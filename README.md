@@ -309,6 +309,28 @@ db.info();                  // ข้อมูล engineVersion, dbId, folderId,
 
 ---
 
+## DB Viewer (ดูข้อมูลแบบตาราง)
+
+รองรับทั้งการเปิดดูจาก **GitHub Pages / GitLab Pages** และการ Deploy เป็น **Google Apps Script Web App**:
+
+### 1. Static DB Viewer (`docs/viewer.html`)
+- **GitHub Pages:** https://allstartech999.github.io/drivedb-gas/viewer.html
+- **GitLab Pages:** https://attane007.gitlab.io/drivedb-gas/viewer.html
+- รองรับ 3 โหมด:
+  1. **Demo DB** — กดดูหน้าตาตารางตัวอย่างได้ทันที
+  2. **เลือกโฟลเดอร์ / ไฟล์จากเครื่อง** (`manifest.json` + `tables/`) — ทำงาน offline 100% ไม่อัปโหลดข้อมูลออกจากเครื่อง
+  3. **Google Drive URL / ID** (รองรับพารามิเตอร์ `?folder=<FOLDER_ID>`) — ใช้ Google API Key สำหรับโฟลเดอร์สาธารณะ หรือ OAuth Access Token สำหรับโฟลเดอร์ส่วนตัว
+- ฟีเจอร์: ค้นหาทุกคอลัมน์, เรียงลำดับ (Sort), ซ่อน/แสดงคอลัมน์, แบ่งหน้า, แสดง/ซ่อนแถวที่ถูก Soft Delete (`_d: 1`), ดู JSON ของแถวแบบ modal, Export CSV (UTF-8 BOM เปิดภาษาไทยใน Excel ได้) และ Export JSON
+
+### 2. GAS Web App Viewer (`viewer/DriveDBViewer.gs` + `viewer/index.html`)
+สำหรับแชร์ลิงก์ดูฐานข้อมูลส่วนตัวโดย **ไม่ติด CORS และไม่ต้องตั้งค่า API Key**:
+1. สร้างหรือเปิดโปรเจกต์ Google Apps Script
+2. วางไฟล์ `viewer/DriveDBViewer.gs` เป็นไฟล์สคริปต์ และสร้างไฟล์ HTML ชื่อ **`Viewer`** โดยวางเนื้อหาจาก `viewer/index.html`
+3. (ตัวเลือก) ตั้งค่า Script Properties ชื่อ `DRIVEDB_DEFAULT_FOLDER_ID` หรือส่ง `?folder=<FOLDER_ID>` ใน URL
+4. กด **Deploy → New deployment → Web app** แล้วแชร์ลิงก์ให้ทีมเปิดดูแบบตารางได้ทันที
+
+---
+
 ## โครงสร้างโปรเจกต์
 
 ```text
@@ -327,7 +349,11 @@ drivedb-gas/
 ├── dist/
 │   └── DriveDB.gs            # Single-file drop-in bundle
 ├── docs/
-│   └── index.html            # GitHub Pages documentation site
+│   ├── index.html            # GitHub/GitLab Pages documentation site
+│   └── viewer.html           # Static DriveDB Table Viewer (Demo / Local / Drive API)
+├── viewer/
+│   ├── DriveDBViewer.gs      # GAS Web App Viewer backend (doGet)
+│   └── index.html            # GAS Web App Viewer frontend (ตั้งชื่อไฟล์ HTML ว่า Viewer)
 ├── test/
 │   └── run_tests.mjs         # Unit tests (13 groups × 4 driver configs)
 └── build.mjs                 # สคริปต์รวม src/*.gs -> dist/DriveDB.gs
