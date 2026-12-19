@@ -336,6 +336,21 @@ function connectByName(name, parentFolderId, options) {
 }
 
 /**
+ * Safely return the active bound Google Sheet, or null if not running in a Sheet-bound script.
+ * @returns {GoogleAppsScript.Spreadsheet.Spreadsheet|null}
+ */
+DriveDBInternal_.getActiveSpreadsheetSafe_ = function () {
+  if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getActiveSpreadsheet) {
+    return null;
+  }
+  try {
+    return SpreadsheetApp.getActiveSpreadsheet() || null;
+  } catch (e) {
+    return null;
+  }
+};
+
+/**
  * Connect to a DriveDB folder placed right next to the currently bound Google Sheet.
  * @param {string=} name Optional DB folder name (defaults to "<Sheet Name> - DB")
  * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
@@ -362,30 +377,48 @@ function connectBesideSheet(name, options) {
 
 /**
  * Smart Zero-Config connect:
- *   - connect()                 -> finds/creates default "DriveDB" folder & remembers it
+ *   - connect()                 -> in a Sheet-bound script: creates/opens "<Sheet Name> - DB" beside the Sheet;
+ *                                  in a standalone script: finds/creates "DriveDB" at Drive root & remembers it
  *   - connect(folderUrl)        -> extracts folder ID from Drive URL & opens it
  *   - connect(folderId)         -> opens existing folder ID directly (25+ chars)
- *   - connect('SchoolDB')       -> finds/creates folder named "SchoolDB" & remembers it
+ *   - connect('SchoolDB')       -> finds/creates folder named "SchoolDB" (beside the Sheet if bound, else root)
  * @param {string=} target Optional folder ID, Drive folder URL, or DB folder name
- * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000, byName: false })
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000, byName: false, parentFolderId: null, atRoot: false })
  * @returns {Object} DriveDB instance
  */
 function connect(target, options) {
+  var opts = options || {};
+  var hasExplicitParent = opts.parentFolderId !== undefined && opts.parentFolderId !== null;
+  var forceRoot = opts.atRoot === true;
+
   if (!target) {
-    return connectByName(DriveDBInternal_.DEFAULT_DB_NAME, null, options);
+    if (!hasExplicitParent && !forceRoot && DriveDBInternal_.getActiveSpreadsheetSafe_()) {
+      return connectBesideSheet(null, opts);
+    }
+    return connectByName(
+      DriveDBInternal_.DEFAULT_DB_NAME,
+      hasExplicitParent ? opts.parentFolderId : null,
+      opts
+    );
   }
   var str = String(target).trim();
-  if (options && options.byName === true) {
-    return connectByName(str, options.parentFolderId || null, options);
+  if (opts.byName === true) {
+    if (!hasExplicitParent && !forceRoot && DriveDBInternal_.getActiveSpreadsheetSafe_()) {
+      return connectBesideSheet(str, opts);
+    }
+    return connectByName(str, hasExplicitParent ? opts.parentFolderId : null, opts);
   }
   var urlId = DriveDBInternal_.extractFolderId_(str);
   if (urlId) {
-    return openById(urlId, options);
+    return openById(urlId, opts);
   }
   if (DriveDBInternal_.looksLikeFolderId_(str)) {
-    return openById(str, options);
+    return openById(str, opts);
   }
-  return connectByName(str, options && options.parentFolderId ? options.parentFolderId : null, options);
+  if (!hasExplicitParent && !forceRoot && DriveDBInternal_.getActiveSpreadsheetSafe_()) {
+    return connectBesideSheet(str, opts);
+  }
+  return connectByName(str, hasExplicitParent ? opts.parentFolderId : null, opts);
 }
 
 /**

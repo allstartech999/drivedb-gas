@@ -60,6 +60,10 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
     return {
       getId: () => id,
       getName: () => files.get(id).name,
+      getParents: () => {
+        const pid = files.get(id).parentId;
+        return iter(pid ? [makeFolderObj(pid)] : []);
+      },
       getBlob: () => ({
         getDataAsString: () => files.get(id).content,
         getBytes: () => Buffer.from(files.get(id).content, 'utf8')
@@ -169,8 +173,12 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
           );
           return { files: matched.map((m) => ({ id: m.id, name: m.name })) };
         },
-        get: (id) => {
+        get: (id, opts) => {
           assert.ok(files.has(id), `Drive.Files.get file not found: ${id}`);
+          if (opts && opts.fields === 'parents') {
+            const pid = files.get(id).parentId;
+            return { parents: pid ? [pid] : [] };
+          }
           const content = files.get(id).content;
           if (simulateV3ArrayBug && content.trimStart().startsWith('[')) {
             throw new Error(`HttpResponseException: Response Code: 200. Message: ${content.slice(0, 120)}...`);
@@ -253,7 +261,9 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
     return sheetObj;
   }
 
+  let activeSpreadsheet = null;
   sandbox.SpreadsheetApp = {
+    getActiveSpreadsheet: () => activeSpreadsheet,
     openById: () => ({
       getSheetByName: (name) => (sheets.has(name) ? sheets.get(name) : null),
       insertSheet: (name) => {
@@ -272,13 +282,25 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
     folders,
     cacheMap,
     sheets,
+    setActiveSpreadsheet: (ss) => {
+      activeSpreadsheet = ss;
+    },
     getSheetWriteCalls: () => sheetWriteCalls,
     getParallelBatchCalls: () => parallelBatchCalls
   };
 }
 
 function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enableParallelFetch = false) {
-  const { DriveDB, cacheMap, sheets, getSheetWriteCalls, getParallelBatchCalls } = createMockEnv({
+  const {
+    DriveDB,
+    files,
+    folders,
+    cacheMap,
+    sheets,
+    setActiveSpreadsheet,
+    getSheetWriteCalls,
+    getParallelBatchCalls
+  } = createMockEnv({
     enableDriveV3,
     simulateV3ArrayBug,
     enableParallelFetch
@@ -524,11 +546,31 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enable
   assert.equal(viewSheet.getCellValue(2, 1), 'VIEW01');
   assert.equal(viewSheet.getCellValue(1, 5), '=SUM(C2:C100)');
 
+  // 15. Sheet-bound auto-detect for connect() / connect(name) / atRoot override
+  const sheetFolderId = 'SHEET_PARENT_FLD';
+  const boundSheetId = 'BOUND_SHEET_FILE';
+  folders.set(sheetFolderId, { id: sheetFolderId, name: 'School Project', parentId: 'ROOT', trashed: false });
+  files.set(boundSheetId, { id: boundSheetId, name: 'StudentApp', parentId: sheetFolderId, content: '', trashed: false });
+  setActiveSpreadsheet({ getId: () => boundSheetId, getName: () => 'StudentApp' });
+
+  const sheetDb = DriveDB.connect();
+  assert.equal(folders.get(sheetDb.folderId).parentId, sheetFolderId);
+  assert.equal(folders.get(sheetDb.folderId).name, 'StudentApp - DB');
+
+  const namedSheetDb = DriveDB.connect('CustomDB');
+  assert.equal(folders.get(namedSheetDb.folderId).parentId, sheetFolderId);
+  assert.equal(folders.get(namedSheetDb.folderId).name, 'CustomDB');
+
+  const rootOverrideDb = DriveDB.connect('RootDB', { atRoot: true });
+  assert.equal(folders.get(rootOverrideDb.folderId).parentId, 'ROOT');
+  assert.equal(folders.get(rootOverrideDb.folderId).name, 'RootDB');
+  setActiveSpreadsheet(null);
+
   if (enableParallelFetch) {
     assert.ok(getParallelBatchCalls() >= 5, `Expected parallel fetchAll calls >= 5, got ${getParallelBatchCalls()}`);
   }
   console.log(
-    `PASS [${driverLabel}] - all 14 test groups passed! (cache keys: ${cacheMap.size}` +
+    `PASS [${driverLabel}] - all 15 test groups passed! (cache keys: ${cacheMap.size}` +
       (enableParallelFetch ? `, parallel batches: ${getParallelBatchCalls()}` : '') +
       ')'
   );

@@ -1292,7 +1292,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
       <div class="tab-panel" id="panel-lib">
         <div class="code-wrap">
           <div class="code-head">
-            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 3 · Identifier: DriveDB</span>
+            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 4 · Identifier: DriveDB</span>
             <button class="copy-btn" type="button" data-copy="code-lib">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -1303,15 +1303,18 @@ tx.<span class="tk-f">commit</span>();</code></pre>
           </div>
           <pre id="code-lib"><code><span class="tk-c">// 1. ในโปรเจกต์ GAS กด "+" ที่ Libraries แล้ววาง Script ID นี้:</span>
 <span class="tk-c">//    1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3</span>
-<span class="tk-c">//    เลือก Version: 3  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
+<span class="tk-c">//    เลือก Version: 4  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
 
 <span class="tk-c">// 2. เชื่อมต่อฐานข้อมูล (เลือกใช้แบบใดแบบหนึ่ง)</span>
-<span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Zero-Config: สร้าง/จำโฟลเดอร์ "DriveDB"</span>
-<span class="tk-k">const</span> db2 = DriveDB.<span class="tk-f">connect</span>(<span class="tk-s">'SchoolDB'</span>);          <span class="tk-c">// ระบุชื่อโฟลเดอร์เอง</span>
+<span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Sheet-bound: วางข้างไฟล์ Sheet | Standalone: My Drive root</span>
+<span class="tk-k">const</span> db2 = DriveDB.<span class="tk-f">connect</span>(<span class="tk-s">'SchoolDB'</span>);          <span class="tk-c">// ระบุชื่อโฟลเดอร์ (Sheet-bound: วางข้างไฟล์ Sheet)</span>
 <span class="tk-k">const</span> db3 = DriveDB.<span class="tk-f">openById</span>(<span class="tk-s">'FOLDER_ID_OR_URL'</span>); <span class="tk-c">// แชร์ DB เดียวกันหลายโปรเจกต์</span>
-<span class="tk-k">const</span> db4 = DriveDB.<span class="tk-f">connectBesideSheet</span>();         <span class="tk-c">// วางโฟลเดอร์ DB คู่กับ Google Sheet</span>
+<span class="tk-k">const</span> db4 = DriveDB.<span class="tk-f">connectBesideSheet</span>();         <span class="tk-c">// บังคับวางโฟลเดอร์ DB คู่กับ Google Sheet โดยตรง</span>
+<span class="tk-k">const</span> db5 = DriveDB.<span class="tk-f">connect</span>(<span class="tk-s">'DriveDB'</span>, { atRoot: <span class="tk-k">true</span> }); <span class="tk-c">// บังคับสร้างที่ My Drive (root)</span>
 
-<span class="tk-c">// กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Drive (และ Sheets ถ้าใช้ connectBesideSheet / syncViewToSheet)</span></code></pre>
+<span class="tk-c">// หมายเหตุ: DriveDB เก็บข้อมูลเป็น JSON บน Google Drive (ไม่ได้เขียนลงแถวใน Sheet อัตโนมัติ)</span>
+<span class="tk-c">// หากต้องการให้ข้อมูลแสดงใน Google Sheet ให้เรียก db.exportToSheet() หรือ db.syncViewToSheet()</span>
+<span class="tk-c">// กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Drive (และ Sheets ถ้าใช้ connect / connectBesideSheet / syncViewToSheet)</span></code></pre>
         </div>
       </div>
 

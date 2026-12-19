@@ -9,6 +9,9 @@
 
 > **เอกสารออนไลน์ (GitHub Pages):** https://allstartech999.github.io/drivedb-gas/
 
+> **หมายเหตุสำคัญ:** DriveDB เก็บข้อมูลเป็น **ไฟล์ JSON บน Google Drive** (`manifest.json`, `_meta.json`, `_idx_bundle.json`, `shard_N.json`) **ไม่ได้เขียนลงแถวใน Google Sheet อัตโนมัติ** เมื่อเรียก `insert()` / `update()` / `delete()`  
+> หากต้องการแสดงข้อมูลในแท็บ Google Sheet ให้เรียก `db.exportToSheet(...)` หรือ `db.syncViewToSheet(...)` เพิ่มเติม
+
 ---
 
 ## จุดเด่น (Features)
@@ -95,11 +98,11 @@ DriveDB/
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
 > **Library Script ID:** `1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3`  
-> **Version ล่าสุด:** `3` · **Identifier:** `DriveDB`
+> **Version ล่าสุด:** `4` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `3`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `4`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
@@ -116,19 +119,21 @@ node test/run_tests.mjs
 ## การเชื่อมต่อฐานข้อมูล (Connection)
 
 ```javascript
-// 1. Zero-Config: หา/สร้างโฟลเดอร์ "DriveDB" และจำ ID ใน Script Properties
+// 1. Zero-Config:
+//    - ถ้าเรียกจากสคริปต์ที่ผูกกับ Google Sheet: สร้าง/เปิดโฟลเดอร์ "<ชื่อไฟล์ Sheet> - DB" ข้างไฟล์ Sheet อัตโนมัติ
+//    - ถ้าเรียกจาก Standalone script: หา/สร้างโฟลเดอร์ "DriveDB" ที่ My Drive (root) และจำ ID ใน Script Properties
 const db = DriveDB.connect();
 
 // 2. ส่งชื่อโฟลเดอร์ / Folder ID / Google Drive URL ได้หมด
+//    (กรณีส่งชื่อโฟลเดอร์ใน Sheet-bound script จะสร้างข้างไฟล์ Sheet ให้เช่นกัน)
 const db2 = DriveDB.connect('SchoolDB');
 const db3 = DriveDB.connect('https://drive.google.com/drive/folders/YOUR_FOLDER_ID');
 const db4 = DriveDB.openById('YOUR_FOLDER_ID', { cache: true, lockTimeoutMs: 15000 });
 
-// 3. สร้างโฟลเดอร์ใหม่ (เลือก parentFolderId ได้)
-const db5 = DriveDB.create('MyAppDB', 'PARENT_FOLDER_ID');
-
-// 4. สำหรับสคริปต์ที่ผูกกับ Google Sheet: สร้างโฟลเดอร์ DB วางคู่กับไฟล์ Sheet เลย
-const db6 = DriveDB.connectBesideSheet();
+// 3. บังคับวางโฟลเดอร์คู่กับไฟล์ Sheet โดยตรง หรือระบุ parentFolderId / atRoot
+const db5 = DriveDB.connectBesideSheet();               // ค่าเริ่มต้น "<ชื่อไฟล์ Sheet> - DB"
+const db6 = DriveDB.connect('DriveDB', { atRoot: true }); // บังคับสร้างที่ My Drive (root)
+const db7 = DriveDB.create('MyAppDB', 'PARENT_FOLDER_ID');
 ```
 
 ### Options ที่รองรับ
@@ -138,6 +143,28 @@ const db6 = DriveDB.connectBesideSheet();
 | `lockTimeoutMs` | `15000` | เวลารอ `LockService` ก่อนโยน `LOCK_TIMEOUT` |
 | `byName` | `false` | บังคับให้ `connect(str, { byName: true })` ค้นหาตามชื่อโฟลเดอร์ |
 | `parentFolderId` | `null` | โฟลเดอร์แม่สำหรับ `connect()` / `connectByName()` / `create()` |
+| `atRoot` | `false` | ตั้งเป็น `true` เพื่อบังคับสร้างที่ My Drive (root) แม้รันจาก Sheet-bound script |
+
+### ตัวอย่างเริ่มต้นสำหรับ Google Sheet (Connect → Insert → แสดงผลใน Sheet)
+```javascript
+function quickStart() {
+  // 1) สร้าง/เปิดโฟลเดอร์ "<ชื่อไฟล์ Sheet> - DB" ข้างไฟล์ Sheet
+  const db = DriveDB.connect();
+
+  // 2) สร้างตารางและเพิ่มข้อมูล (ข้อมูลถูกเก็บเป็นไฟล์ JSON บน Drive)
+  const students = db.defineTable('students', {
+    primaryKey: 'id',
+    autoId: 'seq',
+    unique: ['code'],
+    indexes: ['grade']
+  });
+  students.insert({ code: '67001', name: 'สมชาย', grade: 'M1', score: 85 });
+
+  // 3) ส่งออกข้อมูลไปแสดงในแท็บ Google Sheet (insert ไม่เขียนลง Sheet อัตโนมัติ)
+  const ssId = SpreadsheetApp.getActiveSpreadsheet().getId();
+  db.syncViewToSheet('students', ssId, 'StudentsView');
+}
+```
 
 ---
 
