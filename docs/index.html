@@ -1314,6 +1314,8 @@ tx.<span class="tk-f">commit</span>();</code></pre>
 
 <span class="tk-c">// หมายเหตุ: DriveDB เก็บข้อมูลเป็น JSON บน Google Drive (ไม่ได้เขียนลงแถวใน Sheet อัตโนมัติ)</span>
 <span class="tk-c">// หากต้องการให้ข้อมูลแสดงใน Google Sheet ให้เรียก db.exportToSheet() หรือ db.syncViewToSheet()</span>
+<span class="tk-c">// โค้ดไม่สามารถเปิด Drive API v3 ให้โปรเจกต์ผู้ใช้แบบอัตโนมัติได้ — ผู้ใช้ต้องกด Services → "+" → Drive API (v3) เอง 1 ครั้ง</span>
+<span class="tk-c">// (หากไม่ได้เปิด ระบบจะ fallback ไปใช้ DriveApp ให้อัตโนมัติโดยไม่ crash)</span>
 <span class="tk-c">// กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Drive (และ Sheets ถ้าใช้ connect / connectBesideSheet / syncViewToSheet)</span></code></pre>
         </div>
       </div>

@@ -275,6 +275,24 @@ db.info();                  // ข้อมูล engineVersion, dbId, folderId,
 
 ---
 
+## ข้อจำกัด & คำแนะนำสำหรับ AI / นักพัฒนา (Important Notes for AI & Developers)
+
+เมื่อให้ AI ช่วยเขียนโค้ดหรือแนะนำผู้ใช้ติดตั้ง DriveDB แบบ **GAS Library** ให้ยึดข้อเท็จจริงเหล่านี้เสมอ:
+
+1. **ไม่สามารถเปิด Drive API v3 อัตโนมัติจากโค้ดได้:**  
+   - Google Apps Script ไม่มี API ให้โค้ดหรือ Library สั่งเปิด Advanced Service หรือเด้ง popup ขอเปิด `Drive API v3` ในโปรเจกต์ผู้เรียกได้ (popup "Review Permissions" เป็นเพียงการขอ OAuth scope เท่านั้น)
+   - หากผู้ใช้ต้องการโหมดความเร็วสูง + Parallel `UrlFetchApp.fetchAll()` ต้องแนะนำให้ผู้ใช้กดเปิดเอง **1 ครั้ง** ในโปรเจกต์ของตัวเองที่ **Services → `+` → Drive API (`v3`)** (หรือเพิ่มใน `appsscript.json` ถ้าใช้ `clasp`)
+   - หากผู้ใช้ไม่ได้เปิด Drive API v3 ระบบจะ **fallback ไปใช้ `DriveApp` ให้อัตโนมัติ** (ไม่ crash, `db.driver === 'drive_app'`)
+2. **DriveDB ไม่เขียนลงแถว Google Sheet อัตโนมัติ:**  
+   - `insert()` / `update()` / `delete()` เก็บข้อมูลเป็นไฟล์ JSON บน Google Drive เท่านั้น
+   - หากผู้ใช้ต้องการแสดงข้อมูลในแท็บ Google Sheet ต้องเรียก `db.exportToSheet()` หรือ `db.syncViewToSheet()` เพิ่มเติม
+3. **ตำแหน่งโฟลเดอร์เริ่มต้น (`DriveDB.connect()`):**  
+   - ใน **Sheet-bound script**: สร้าง/เปิดโฟลเดอร์ `<ชื่อไฟล์ Sheet> - DB` วางข้างไฟล์ Sheet อัตโนมัติ และเก็บ `folderId` ใน `PropertiesService.getDocumentProperties()` แยกตาม `ss.getId()` (ไม่ชนกันข้ามโปรเจกต์ที่ใช้ Library เดียวกัน)
+   - ใน **Standalone script**: สร้าง/เปิดโฟลเดอร์ `DriveDB` ที่ My Drive (root)
+   - หากต้องการบังคับสร้างที่ root จาก Sheet-bound script ให้ส่ง `{ atRoot: true }`
+
+---
+
 ## Error Codes มาตรฐาน
 
 เข้าถึงได้ผ่าน `DriveDB.ERROR_CODES` หรือ `DriveDB.getErrorCodes()`:
