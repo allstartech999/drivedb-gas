@@ -23,7 +23,11 @@ var DriveDB = (function () {
   DriveDBInternal_.DEFAULT_SHARD_SIZE = 1500;
   DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS = 15000;
   DriveDBInternal_.CACHE_CHUNK_BYTES = 80000; // safe margin below GAS 100 KB limit
+  DriveDBInternal_.CACHE_GZIP_THRESHOLD_BYTES = 40000; // compress L2 entries above ~40 KB
+  DriveDBInternal_.CACHE_GZIP_PREFIX = 'gz:';
   DriveDBInternal_.CACHE_TTL_SEC = 21600;     // 6 hours max for CacheService
+  DriveDBInternal_.BATCH_MAX_RETRIES = 3;
+  DriveDBInternal_.BATCH_RETRY_BASE_MS = 200;
   DriveDBInternal_.DEFAULT_PROP_KEY = 'DRIVEDB_DEFAULT_FOLDER_ID';
   DriveDBInternal_.SHEET_EXPORT_PROP_PREFIX = 'ddb:sheet_export:';
 
@@ -365,9 +369,22 @@ var DriveDB = (function () {
       );
     }
 
+    function isRetryableHttpCode_(code) {
+      return code === 429 || (code >= 500 && code < 600);
+    }
+
+    function sleepBackoff_(attempt) {
+      var baseMs = DriveDBInternal_.BATCH_RETRY_BASE_MS || 200;
+      var delayMs = baseMs * Math.pow(2, attempt) + Math.floor(Math.random() * 50);
+      if (typeof Utilities !== 'undefined' && Utilities && typeof Utilities.sleep === 'function') {
+        Utilities.sleep(delayMs);
+      }
+    }
+
     /**
      * Read multiple JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
-     * Falls back cleanly to sequential readJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+     * Retries only transient HTTP 429/5xx failures with exponential backoff before falling back
+     * cleanly to sequential readJsonFile().
      * @param {string[]} fileIds
      * @returns {Object.<string, *>} map of fileId -> parsed JSON value
      */
@@ -394,46 +411,70 @@ var DriveDB = (function () {
         return result;
       }
       var token = ScriptApp.getOAuthToken();
-      var requests = [];
+      var pending = [];
       for (var i = 0; i < uniqueIds.length; i++) {
-        requests.push({
-          url:
-            'https://www.googleapis.com/drive/v3/files/' +
-            encodeURIComponent(uniqueIds[i]) +
-            '?alt=media',
-          method: 'get',
-          headers: { Authorization: 'Bearer ' + token },
-          muteHttpExceptions: true
+        pending.push({
+          id: uniqueIds[i],
+          req: {
+            url:
+              'https://www.googleapis.com/drive/v3/files/' +
+              encodeURIComponent(uniqueIds[i]) +
+              '?alt=media',
+            method: 'get',
+            headers: { Authorization: 'Bearer ' + token },
+            muteHttpExceptions: true
+          }
         });
       }
-      var responses;
-      try {
-        responses = UrlFetchApp.fetchAll(requests);
-      } catch (e) {
-        for (var f = 0; f < uniqueIds.length; f++) {
-          result[uniqueIds[f]] = readJsonFile(uniqueIds[f]);
+      var maxRetries = DriveDBInternal_.BATCH_MAX_RETRIES || 3;
+      for (var attempt = 0; attempt <= maxRetries && pending.length > 0; attempt++) {
+        if (attempt > 0) {
+          sleepBackoff_(attempt - 1);
         }
-        return result;
-      }
-      for (var r = 0; r < responses.length; r++) {
-        var id = uniqueIds[r];
-        var code = responses[r].getResponseCode();
-        if (code >= 200 && code < 300) {
-          try {
-            result[id] = JSON.parse(responses[r].getContentText());
+        var reqs = [];
+        for (var p = 0; p < pending.length; p++) {
+          reqs.push(pending[p].req);
+        }
+        var responses;
+        try {
+          responses = UrlFetchApp.fetchAll(reqs);
+        } catch (e) {
+          if (attempt < maxRetries) {
             continue;
-          } catch (parseErr) {
-            // fall through to readJsonFile fallback
+          }
+          for (var f = 0; f < pending.length; f++) {
+            result[pending[f].id] = readJsonFile(pending[f].id);
+          }
+          return result;
+        }
+        var nextPending = [];
+        for (var r = 0; r < responses.length; r++) {
+          var entry = pending[r];
+          var code = responses[r].getResponseCode();
+          if (code >= 200 && code < 300) {
+            try {
+              result[entry.id] = JSON.parse(responses[r].getContentText());
+              continue;
+            } catch (parseErr) {
+              result[entry.id] = readJsonFile(entry.id);
+              continue;
+            }
+          }
+          if (isRetryableHttpCode_(code) && attempt < maxRetries) {
+            nextPending.push(entry);
+          } else {
+            result[entry.id] = readJsonFile(entry.id);
           }
         }
-        result[id] = readJsonFile(id);
+        pending = nextPending;
       }
       return result;
     }
 
     /**
      * Write multiple existing JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
-     * Falls back cleanly to sequential writeJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+     * Retries only transient HTTP 429/5xx failures with exponential backoff before falling back
+     * cleanly to sequential writeJsonFile().
      * @param {Array<{fileId: string, data?: *, serializedText?: string}>} items
      */
     function writeJsonFilesBatch(items) {
@@ -449,38 +490,61 @@ var DriveDB = (function () {
         return;
       }
       var token = ScriptApp.getOAuthToken();
-      var requests = [];
-      var texts = [];
+      var pending = [];
       for (var i = 0; i < items.length; i++) {
         var it = items[i];
         var text = typeof it.serializedText === 'string' ? it.serializedText : JSON.stringify(it.data);
-        texts.push(text);
-        requests.push({
-          url:
-            'https://www.googleapis.com/upload/drive/v3/files/' +
-            encodeURIComponent(it.fileId) +
-            '?uploadType=media&fields=id',
-          method: 'patch',
-          contentType: 'application/json; charset=UTF-8',
-          headers: { Authorization: 'Bearer ' + token },
-          payload: text,
-          muteHttpExceptions: true
+        pending.push({
+          item: it,
+          text: text,
+          req: {
+            url:
+              'https://www.googleapis.com/upload/drive/v3/files/' +
+              encodeURIComponent(it.fileId) +
+              '?uploadType=media&fields=id',
+            method: 'patch',
+            contentType: 'application/json; charset=UTF-8',
+            headers: { Authorization: 'Bearer ' + token },
+            payload: text,
+            muteHttpExceptions: true
+          }
         });
       }
-      var responses;
-      try {
-        responses = UrlFetchApp.fetchAll(requests);
-      } catch (e) {
-        for (var f = 0; f < items.length; f++) {
-          writeJsonFile(items[f].fileId, items[f].data, texts[f]);
+      var maxRetries = DriveDBInternal_.BATCH_MAX_RETRIES || 3;
+      for (var attempt = 0; attempt <= maxRetries && pending.length > 0; attempt++) {
+        if (attempt > 0) {
+          sleepBackoff_(attempt - 1);
         }
-        return;
-      }
-      for (var r = 0; r < responses.length; r++) {
-        var code = responses[r].getResponseCode();
-        if (code < 200 || code >= 300) {
-          writeJsonFile(items[r].fileId, items[r].data, texts[r]);
+        var reqs = [];
+        for (var p = 0; p < pending.length; p++) {
+          reqs.push(pending[p].req);
         }
+        var responses;
+        try {
+          responses = UrlFetchApp.fetchAll(reqs);
+        } catch (e) {
+          if (attempt < maxRetries) {
+            continue;
+          }
+          for (var f = 0; f < pending.length; f++) {
+            writeJsonFile(pending[f].item.fileId, pending[f].item.data, pending[f].text);
+          }
+          return;
+        }
+        var nextPending = [];
+        for (var r = 0; r < responses.length; r++) {
+          var entry = pending[r];
+          var code = responses[r].getResponseCode();
+          if (code >= 200 && code < 300) {
+            continue;
+          }
+          if (isRetryableHttpCode_(code) && attempt < maxRetries) {
+            nextPending.push(entry);
+          } else {
+            writeJsonFile(entry.item.fileId, entry.item.data, entry.text);
+          }
+        }
+        pending = nextPending;
       }
     }
 
@@ -593,6 +657,46 @@ var DriveDB = (function () {
       return 'ddb:' + dbId + ':' + key;
     }
 
+    function canGzip_() {
+      return (
+        typeof Utilities !== 'undefined' &&
+        Utilities &&
+        typeof Utilities.newBlob === 'function' &&
+        typeof Utilities.gzip === 'function' &&
+        typeof Utilities.ungzip === 'function' &&
+        typeof Utilities.base64Encode === 'function' &&
+        typeof Utilities.base64Decode === 'function'
+      );
+    }
+
+    function encodeForL2_(text) {
+      var threshold = DriveDBInternal_.CACHE_GZIP_THRESHOLD_BYTES || 40000;
+      var prefix = DriveDBInternal_.CACHE_GZIP_PREFIX || 'gz:';
+      if (!canGzip_() || text.length < Math.floor(threshold / 3)) {
+        return text;
+      }
+      if (DriveDBInternal_.byteLength(text) <= threshold) {
+        return text;
+      }
+      try {
+        var gzBlob = Utilities.gzip(Utilities.newBlob(text, 'application/json'));
+        var encoded = prefix + Utilities.base64Encode(gzBlob.getBytes());
+        return encoded.length < text.length ? encoded : text;
+      } catch (e) {
+        return text;
+      }
+    }
+
+    function decodeFromL2_(raw) {
+      var prefix = DriveDBInternal_.CACHE_GZIP_PREFIX || 'gz:';
+      if (raw.indexOf(prefix) === 0 && canGzip_()) {
+        var bytes = Utilities.base64Decode(raw.slice(prefix.length));
+        var jsonText = Utilities.ungzip(Utilities.newBlob(bytes, 'application/x-gzip')).getDataAsString('UTF-8');
+        return JSON.parse(jsonText);
+      }
+      return JSON.parse(raw);
+    }
+
     /**
      * Split a string into chunks that each fit within CACHE_CHUNK_BYTES (UTF-8 safe).
      * @param {string} str
@@ -631,7 +735,7 @@ var DriveDB = (function () {
         // Single RPC covers both single-key fast path (<= 80 KB) and chunked metadata lookup
         var probe = cache.getAll([fullKey, fullKey + ':m']);
         if (probe[fullKey] !== undefined && probe[fullKey] !== null) {
-          var singleParsed = JSON.parse(probe[fullKey]);
+          var singleParsed = decodeFromL2_(probe[fullKey]);
           ram[fullKey] = singleParsed;
           return singleParsed;
         }
@@ -652,7 +756,7 @@ var DriveDB = (function () {
           }
           joined += part;
         }
-        var parsed = JSON.parse(joined);
+        var parsed = decodeFromL2_(joined);
         ram[fullKey] = parsed;
         return parsed;
       } catch (e) {
@@ -689,7 +793,7 @@ var DriveDB = (function () {
           text = typeof preSerializedText === 'string' ? preSerializedText : JSON.stringify(value);
           // Skip redundant JSON.parse() for internal immutable/freshly-committed objects
           ram[fullKey] = skipL1Clone ? value : JSON.parse(text);
-          var chunks = splitIntoChunks_(text);
+          var chunks = splitIntoChunks_(encodeForL2_(text));
           var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
           if (chunks.length === 1) {
             // Single-key fast path: avoids storing/reading separate :m metadata key
@@ -786,7 +890,7 @@ var DriveDB = (function () {
           var fk = missing[m];
           if (probe[fk] !== undefined && probe[fk] !== null) {
             try {
-              ram[fk] = JSON.parse(probe[fk]);
+              ram[fk] = decodeFromL2_(probe[fk]);
             } catch (pe) {
               // ignore corrupted single entry
             }
@@ -820,7 +924,7 @@ var DriveDB = (function () {
           }
           if (complete) {
             try {
-              ram[entry.fullKey] = JSON.parse(joined);
+              ram[entry.fullKey] = decodeFromL2_(joined);
             } catch (pe2) {
               // ignore corrupted chunked entry
             }
@@ -1134,8 +1238,12 @@ var DriveDB = (function () {
     var ERR = DriveDBInternal_.ERROR_CODES;
     var cache = dbContext.cache;
     var lockTimeout = dbContext.options.lockTimeoutMs || DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS;
+    var lockMode = dbContext.options.locking === 'none' ? 'none' : 'script';
 
     function withLock_(fn) {
+      if (lockMode === 'none') {
+        return fn();
+      }
       var hasLockService = typeof LockService !== 'undefined' && LockService.getScriptLock;
       if (!hasLockService) {
         return fn();
@@ -1198,24 +1306,51 @@ var DriveDB = (function () {
         job: { fileId: info.metaFileId, serializedText: text },
         cacheKey: metaCacheKey_(),
         value: meta,
-        text: text
+        text: text,
+        isCommitPointer: true
       };
     }
 
+    /**
+     * Lightweight Two-Phase Commit (2PC):
+     *  Phase 1: write all shard and index files concurrently via writeJsonFilesBatch().
+     *  Phase 2: only after Phase 1 succeeds, commit _meta.json as the final pointer.
+     *  Cache is updated only after both phases succeed so uncommitted state is never exposed.
+     */
     function flushWriteBatch_(pending) {
-      var jobs = [];
-      var entries = [];
+      var dataJobs = [];
+      var dataEntries = [];
+      var metaEntries = [];
       for (var i = 0; i < pending.length; i++) {
-        if (pending[i]) {
-          jobs.push(pending[i].job);
-          entries.push(pending[i]);
+        var item = pending[i];
+        if (!item) continue;
+        if (item.isCommitPointer) {
+          metaEntries.push(item);
+        } else {
+          dataJobs.push(item.job);
+          dataEntries.push(item);
         }
       }
-      if (jobs.length === 0) return;
-      Storage.writeJsonFilesBatch(jobs);
-      for (var c = 0; c < entries.length; c++) {
-        var e = entries[c];
+      if (dataJobs.length === 0 && metaEntries.length === 0) return;
+
+      if (dataJobs.length > 0) {
+        Storage.writeJsonFilesBatch(dataJobs);
+      }
+      if (metaEntries.length > 0) {
+        var metaJobs = [];
+        for (var m = 0; m < metaEntries.length; m++) {
+          metaJobs.push(metaEntries[m].job);
+        }
+        Storage.writeJsonFilesBatch(metaJobs);
+      }
+
+      for (var c = 0; c < dataEntries.length; c++) {
+        var e = dataEntries[c];
         cache.set(e.cacheKey, e.value, undefined, e.text, true);
+      }
+      for (var mc = 0; mc < metaEntries.length; mc++) {
+        var me = metaEntries[mc];
+        cache.set(me.cacheKey, me.value, undefined, me.text, true);
       }
     }
 

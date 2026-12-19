@@ -11,7 +11,11 @@ DriveDBInternal_.DEFAULT_DB_NAME = 'DriveDB';
 DriveDBInternal_.DEFAULT_SHARD_SIZE = 1500;
 DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS = 15000;
 DriveDBInternal_.CACHE_CHUNK_BYTES = 80000; // safe margin below GAS 100 KB limit
+DriveDBInternal_.CACHE_GZIP_THRESHOLD_BYTES = 40000; // compress L2 entries above ~40 KB
+DriveDBInternal_.CACHE_GZIP_PREFIX = 'gz:';
 DriveDBInternal_.CACHE_TTL_SEC = 21600;     // 6 hours max for CacheService
+DriveDBInternal_.BATCH_MAX_RETRIES = 3;
+DriveDBInternal_.BATCH_RETRY_BASE_MS = 200;
 DriveDBInternal_.DEFAULT_PROP_KEY = 'DRIVEDB_DEFAULT_FOLDER_ID';
 DriveDBInternal_.SHEET_EXPORT_PROP_PREFIX = 'ddb:sheet_export:';
 

@@ -1123,3 +1123,215 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
 
   console.log('PASS [Round 2: query() builder, defineTables, syncAllToSheet, compactAll, createSheetMenu] - passed!');
 }
+
+// ============================================================
+// Round 3: Partial retry (429/5xx), L2 gzip cache, 2PC, locking
+// ============================================================
+{
+  const zlib = await import('node:zlib');
+  const srcDir = path.join(__dirname, '..', 'src');
+
+  // 1) Partial Retry on 429 / 503 in readJsonFilesBatch & writeJsonFilesBatch
+  {
+    const files = new Map([
+      ['f1', JSON.stringify({ id: 1 })],
+      ['f2', JSON.stringify({ id: 2 })],
+      ['f3', JSON.stringify({ id: 3 })]
+    ]);
+    const batchSizes = [];
+    const slept = [];
+    let readAttempt = 0;
+    let writeAttempt = 0;
+
+    const sandbox = {
+      console,
+      Utilities: {
+        newBlob: (str) => ({ getDataAsString: () => str }),
+        sleep: (ms) => slept.push(ms)
+      },
+      ScriptApp: { getOAuthToken: () => 'tok' },
+      Drive: {
+        Files: {
+          get: (id) => files.get(id),
+          create: () => ({ id: 'x', name: 'x' }),
+          update: (_meta, id, blob) => files.set(id, blob.getDataAsString())
+        }
+      },
+      UrlFetchApp: {
+        fetchAll: (reqs) => {
+          batchSizes.push(reqs.length);
+          const isWrite = reqs[0].method === 'patch';
+          if (!isWrite) {
+            readAttempt++;
+            if (readAttempt === 1) {
+              return reqs.map((_r, i) => ({
+                getResponseCode: () => (i === 0 ? 200 : i === 1 ? 429 : 503),
+                getContentText: () => files.get('f' + (i + 1))
+              }));
+            }
+            return reqs.map((r) => {
+              const m = r.url.match(/files\/([^?]+)/);
+              return { getResponseCode: () => 200, getContentText: () => files.get(m[1]) };
+            });
+          } else {
+            writeAttempt++;
+            if (writeAttempt === 1) {
+              return reqs.map((_r, i) => ({
+                getResponseCode: () => (i === 0 ? 200 : 429),
+                getContentText: () => '{}'
+              }));
+            }
+            return reqs.map((r) => {
+              const m = r.url.match(/files\/([^?]+)/);
+              files.set(m[1], r.payload);
+              return { getResponseCode: () => 200, getContentText: () => '{}' };
+            });
+          }
+        }
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${fs.readFileSync(path.join(srcDir, 'Constants.gs'), 'utf8')}\n` +
+        `${fs.readFileSync(path.join(srcDir, 'StorageAdapter.gs'), 'utf8')}`,
+      sandbox
+    );
+
+    const readOut = sandbox.DriveDBInternal_.Storage.readJsonFilesBatch(['f1', 'f2', 'f3']);
+    assert.deepEqual(
+      { f1: readOut.f1.id, f2: readOut.f2.id, f3: readOut.f3.id },
+      { f1: 1, f2: 2, f3: 3 }
+    );
+    assert.deepEqual(batchSizes.slice(0, 2), [3, 2]); // retried ONLY the 2 failed files
+
+    sandbox.DriveDBInternal_.Storage.writeJsonFilesBatch([
+      { fileId: 'f1', serializedText: JSON.stringify({ id: 10 }) },
+      { fileId: 'f2', serializedText: JSON.stringify({ id: 20 }) },
+      { fileId: 'f3', serializedText: JSON.stringify({ id: 30 }) }
+    ]);
+    assert.deepEqual(batchSizes.slice(2), [3, 2]); // retried ONLY the 2 failed files
+    assert.equal(JSON.parse(files.get('f2')).id, 20);
+    assert.equal(JSON.parse(files.get('f3')).id, 30);
+    assert.equal(slept.length, 2);
+  }
+
+  // 2) Adaptive Utilities.gzip() L2 Cache (single-key compressed + legacy raw fallback)
+  {
+    const store = new Map();
+    const makeBlob = (input, mime) => ({
+      mime: mime || 'application/json',
+      buf: Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8'),
+      getBytes() {
+        return Array.from(this.buf);
+      },
+      getDataAsString() {
+        return this.buf.toString('utf8');
+      }
+    });
+    const sandbox = {
+      console,
+      CacheService: {
+        getScriptCache: () => ({
+          get: (k) => (store.has(k) ? store.get(k) : null),
+          getAll: (ks) => {
+            const out = {};
+            for (const k of ks) {
+              if (store.has(k)) out[k] = store.get(k);
+            }
+            return out;
+          },
+          putAll: (map) => {
+            for (const [k, v] of Object.entries(map)) store.set(k, v);
+          },
+          removeAll: (ks) => {
+            for (const k of ks) store.delete(k);
+          }
+        })
+      },
+      Utilities: {
+        newBlob: (data, mime) => {
+          if (Array.isArray(data)) return makeBlob(Buffer.from(data.map((b) => b & 0xff)), mime);
+          return makeBlob(data, mime);
+        },
+        gzip: (blob) => makeBlob(zlib.gzipSync(blob.buf), 'application/x-gzip'),
+        ungzip: (blob) => makeBlob(zlib.gunzipSync(blob.buf), 'application/json'),
+        base64Encode: (bytes) => Buffer.from(bytes.map((b) => b & 0xff)).toString('base64'),
+        base64Decode: (str) => Array.from(Buffer.from(str, 'base64'))
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(
+      `${fs.readFileSync(path.join(srcDir, 'Constants.gs'), 'utf8')}\n` +
+        `${fs.readFileSync(path.join(srcDir, 'CacheLayer.gs'), 'utf8')}`,
+      sandbox
+    );
+
+    const cache = sandbox.DriveDBInternal_.createCache('dbgz', true);
+    const bigPayload = Array.from({ length: 1200 }, (_, i) => ({
+      id: 'row_' + i,
+      note: 'repeated Thai text ทดสอบข้อมูลขนาดใหญ่ เพื่อตรวจสอบการบีบอัด'
+    }));
+    const rawText = JSON.stringify(bigPayload);
+    assert.ok(Buffer.byteLength(rawText, 'utf8') > 80000);
+
+    cache.set('big', bigPayload, 3600, rawText, true);
+    assert.equal(store.has('ddb:dbgz:big'), true); // fits in 1 key after gzip!
+    assert.equal(store.has('ddb:dbgz:big:m'), false); // no chunking needed!
+    assert.ok(store.get('ddb:dbgz:big').startsWith('gz:'));
+    assert.ok(store.get('ddb:dbgz:big').length < rawText.length * 0.25);
+
+    cache.clearRam();
+    const loaded = cache.get('big');
+    assert.equal(loaded.length, 1200);
+    assert.equal(loaded[5].id, 'row_5');
+
+    // prefetch also decompresses transparently
+    cache.clearRam();
+    cache.prefetch(['big']);
+    assert.equal(cache.hasRam('big'), true);
+    assert.equal(cache.getRef('big')[1199].id, 'row_1199');
+
+    // legacy uncompressed entry still loads cleanly
+    store.set('ddb:dbgz:legacy', JSON.stringify({ ok: true }));
+    assert.equal(cache.get('legacy').ok, true);
+  }
+
+  // 3) Lightweight 2PC ordering (_meta.json committed last) + locking: 'none'
+  {
+    const { sandbox, files } = createMockEnv({ enableDriveV3: true, enableParallelFetch: false });
+    vm.runInContext(bundleCode, sandbox);
+    const writeOrder = [];
+    const origUpdate = sandbox.Drive.Files.update;
+    sandbox.Drive.Files.update = function (meta, fileId, blob, opts) {
+      const f = files.get(fileId);
+      if (f) writeOrder.push(f.name);
+      return origUpdate.call(this, meta, fileId, blob, opts);
+    };
+
+    let lockCalls = 0;
+    const origGetScriptLock = sandbox.LockService.getScriptLock;
+    sandbox.LockService.getScriptLock = function () {
+      lockCalls++;
+      return origGetScriptLock();
+    };
+
+    const dbLocked = sandbox.DriveDB.create('TwoPcDB');
+    const tLocked = dbLocked.defineTable('items', { primaryKey: 'id', indexes: ['cat'] });
+    writeOrder.length = 0;
+    lockCalls = 0;
+    tLocked.insert({ id: '1', cat: 'A', name: 'One' });
+    assert.ok(lockCalls > 0, 'default locking must acquire ScriptLock');
+    assert.equal(writeOrder[writeOrder.length - 1], '_meta.json', '_meta.json must be committed last (2PC)');
+    assert.ok(writeOrder.indexOf('_idx_bundle.json') < writeOrder.indexOf('_meta.json'));
+
+    // locking: 'none' skips LockService
+    const dbNoLock = sandbox.DriveDB.openById(dbLocked.folderId, { locking: 'none' });
+    const tNoLock = dbNoLock.table('items');
+    lockCalls = 0;
+    tNoLock.insert({ id: '2', cat: 'B', name: 'Two' });
+    assert.equal(lockCalls, 0, "locking: 'none' must skip LockService");
+    assert.equal(tNoLock.count(), 2);
+  }
+
+  console.log('PASS [Round 3: partial retry 429/5xx, gzip L2 cache, 2PC commit ordering, locking option] - passed!');
+}

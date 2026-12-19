@@ -23,6 +23,46 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     return 'ddb:' + dbId + ':' + key;
   }
 
+  function canGzip_() {
+    return (
+      typeof Utilities !== 'undefined' &&
+      Utilities &&
+      typeof Utilities.newBlob === 'function' &&
+      typeof Utilities.gzip === 'function' &&
+      typeof Utilities.ungzip === 'function' &&
+      typeof Utilities.base64Encode === 'function' &&
+      typeof Utilities.base64Decode === 'function'
+    );
+  }
+
+  function encodeForL2_(text) {
+    var threshold = DriveDBInternal_.CACHE_GZIP_THRESHOLD_BYTES || 40000;
+    var prefix = DriveDBInternal_.CACHE_GZIP_PREFIX || 'gz:';
+    if (!canGzip_() || text.length < Math.floor(threshold / 3)) {
+      return text;
+    }
+    if (DriveDBInternal_.byteLength(text) <= threshold) {
+      return text;
+    }
+    try {
+      var gzBlob = Utilities.gzip(Utilities.newBlob(text, 'application/json'));
+      var encoded = prefix + Utilities.base64Encode(gzBlob.getBytes());
+      return encoded.length < text.length ? encoded : text;
+    } catch (e) {
+      return text;
+    }
+  }
+
+  function decodeFromL2_(raw) {
+    var prefix = DriveDBInternal_.CACHE_GZIP_PREFIX || 'gz:';
+    if (raw.indexOf(prefix) === 0 && canGzip_()) {
+      var bytes = Utilities.base64Decode(raw.slice(prefix.length));
+      var jsonText = Utilities.ungzip(Utilities.newBlob(bytes, 'application/x-gzip')).getDataAsString('UTF-8');
+      return JSON.parse(jsonText);
+    }
+    return JSON.parse(raw);
+  }
+
   /**
    * Split a string into chunks that each fit within CACHE_CHUNK_BYTES (UTF-8 safe).
    * @param {string} str
@@ -61,7 +101,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
       // Single RPC covers both single-key fast path (<= 80 KB) and chunked metadata lookup
       var probe = cache.getAll([fullKey, fullKey + ':m']);
       if (probe[fullKey] !== undefined && probe[fullKey] !== null) {
-        var singleParsed = JSON.parse(probe[fullKey]);
+        var singleParsed = decodeFromL2_(probe[fullKey]);
         ram[fullKey] = singleParsed;
         return singleParsed;
       }
@@ -82,7 +122,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         }
         joined += part;
       }
-      var parsed = JSON.parse(joined);
+      var parsed = decodeFromL2_(joined);
       ram[fullKey] = parsed;
       return parsed;
     } catch (e) {
@@ -119,7 +159,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         text = typeof preSerializedText === 'string' ? preSerializedText : JSON.stringify(value);
         // Skip redundant JSON.parse() for internal immutable/freshly-committed objects
         ram[fullKey] = skipL1Clone ? value : JSON.parse(text);
-        var chunks = splitIntoChunks_(text);
+        var chunks = splitIntoChunks_(encodeForL2_(text));
         var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
         if (chunks.length === 1) {
           // Single-key fast path: avoids storing/reading separate :m metadata key
@@ -216,7 +256,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         var fk = missing[m];
         if (probe[fk] !== undefined && probe[fk] !== null) {
           try {
-            ram[fk] = JSON.parse(probe[fk]);
+            ram[fk] = decodeFromL2_(probe[fk]);
           } catch (pe) {
             // ignore corrupted single entry
           }
@@ -250,7 +290,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         }
         if (complete) {
           try {
-            ram[entry.fullKey] = JSON.parse(joined);
+            ram[entry.fullKey] = decodeFromL2_(joined);
           } catch (pe2) {
             // ignore corrupted chunked entry
           }

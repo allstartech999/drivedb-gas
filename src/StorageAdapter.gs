@@ -239,9 +239,22 @@ DriveDBInternal_.Storage = (function () {
     );
   }
 
+  function isRetryableHttpCode_(code) {
+    return code === 429 || (code >= 500 && code < 600);
+  }
+
+  function sleepBackoff_(attempt) {
+    var baseMs = DriveDBInternal_.BATCH_RETRY_BASE_MS || 200;
+    var delayMs = baseMs * Math.pow(2, attempt) + Math.floor(Math.random() * 50);
+    if (typeof Utilities !== 'undefined' && Utilities && typeof Utilities.sleep === 'function') {
+      Utilities.sleep(delayMs);
+    }
+  }
+
   /**
    * Read multiple JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
-   * Falls back cleanly to sequential readJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+   * Retries only transient HTTP 429/5xx failures with exponential backoff before falling back
+   * cleanly to sequential readJsonFile().
    * @param {string[]} fileIds
    * @returns {Object.<string, *>} map of fileId -> parsed JSON value
    */
@@ -268,46 +281,70 @@ DriveDBInternal_.Storage = (function () {
       return result;
     }
     var token = ScriptApp.getOAuthToken();
-    var requests = [];
+    var pending = [];
     for (var i = 0; i < uniqueIds.length; i++) {
-      requests.push({
-        url:
-          'https://www.googleapis.com/drive/v3/files/' +
-          encodeURIComponent(uniqueIds[i]) +
-          '?alt=media',
-        method: 'get',
-        headers: { Authorization: 'Bearer ' + token },
-        muteHttpExceptions: true
+      pending.push({
+        id: uniqueIds[i],
+        req: {
+          url:
+            'https://www.googleapis.com/drive/v3/files/' +
+            encodeURIComponent(uniqueIds[i]) +
+            '?alt=media',
+          method: 'get',
+          headers: { Authorization: 'Bearer ' + token },
+          muteHttpExceptions: true
+        }
       });
     }
-    var responses;
-    try {
-      responses = UrlFetchApp.fetchAll(requests);
-    } catch (e) {
-      for (var f = 0; f < uniqueIds.length; f++) {
-        result[uniqueIds[f]] = readJsonFile(uniqueIds[f]);
+    var maxRetries = DriveDBInternal_.BATCH_MAX_RETRIES || 3;
+    for (var attempt = 0; attempt <= maxRetries && pending.length > 0; attempt++) {
+      if (attempt > 0) {
+        sleepBackoff_(attempt - 1);
       }
-      return result;
-    }
-    for (var r = 0; r < responses.length; r++) {
-      var id = uniqueIds[r];
-      var code = responses[r].getResponseCode();
-      if (code >= 200 && code < 300) {
-        try {
-          result[id] = JSON.parse(responses[r].getContentText());
+      var reqs = [];
+      for (var p = 0; p < pending.length; p++) {
+        reqs.push(pending[p].req);
+      }
+      var responses;
+      try {
+        responses = UrlFetchApp.fetchAll(reqs);
+      } catch (e) {
+        if (attempt < maxRetries) {
           continue;
-        } catch (parseErr) {
-          // fall through to readJsonFile fallback
+        }
+        for (var f = 0; f < pending.length; f++) {
+          result[pending[f].id] = readJsonFile(pending[f].id);
+        }
+        return result;
+      }
+      var nextPending = [];
+      for (var r = 0; r < responses.length; r++) {
+        var entry = pending[r];
+        var code = responses[r].getResponseCode();
+        if (code >= 200 && code < 300) {
+          try {
+            result[entry.id] = JSON.parse(responses[r].getContentText());
+            continue;
+          } catch (parseErr) {
+            result[entry.id] = readJsonFile(entry.id);
+            continue;
+          }
+        }
+        if (isRetryableHttpCode_(code) && attempt < maxRetries) {
+          nextPending.push(entry);
+        } else {
+          result[entry.id] = readJsonFile(entry.id);
         }
       }
-      result[id] = readJsonFile(id);
+      pending = nextPending;
     }
     return result;
   }
 
   /**
    * Write multiple existing JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
-   * Falls back cleanly to sequential writeJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+   * Retries only transient HTTP 429/5xx failures with exponential backoff before falling back
+   * cleanly to sequential writeJsonFile().
    * @param {Array<{fileId: string, data?: *, serializedText?: string}>} items
    */
   function writeJsonFilesBatch(items) {
@@ -323,38 +360,61 @@ DriveDBInternal_.Storage = (function () {
       return;
     }
     var token = ScriptApp.getOAuthToken();
-    var requests = [];
-    var texts = [];
+    var pending = [];
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
       var text = typeof it.serializedText === 'string' ? it.serializedText : JSON.stringify(it.data);
-      texts.push(text);
-      requests.push({
-        url:
-          'https://www.googleapis.com/upload/drive/v3/files/' +
-          encodeURIComponent(it.fileId) +
-          '?uploadType=media&fields=id',
-        method: 'patch',
-        contentType: 'application/json; charset=UTF-8',
-        headers: { Authorization: 'Bearer ' + token },
-        payload: text,
-        muteHttpExceptions: true
+      pending.push({
+        item: it,
+        text: text,
+        req: {
+          url:
+            'https://www.googleapis.com/upload/drive/v3/files/' +
+            encodeURIComponent(it.fileId) +
+            '?uploadType=media&fields=id',
+          method: 'patch',
+          contentType: 'application/json; charset=UTF-8',
+          headers: { Authorization: 'Bearer ' + token },
+          payload: text,
+          muteHttpExceptions: true
+        }
       });
     }
-    var responses;
-    try {
-      responses = UrlFetchApp.fetchAll(requests);
-    } catch (e) {
-      for (var f = 0; f < items.length; f++) {
-        writeJsonFile(items[f].fileId, items[f].data, texts[f]);
+    var maxRetries = DriveDBInternal_.BATCH_MAX_RETRIES || 3;
+    for (var attempt = 0; attempt <= maxRetries && pending.length > 0; attempt++) {
+      if (attempt > 0) {
+        sleepBackoff_(attempt - 1);
       }
-      return;
-    }
-    for (var r = 0; r < responses.length; r++) {
-      var code = responses[r].getResponseCode();
-      if (code < 200 || code >= 300) {
-        writeJsonFile(items[r].fileId, items[r].data, texts[r]);
+      var reqs = [];
+      for (var p = 0; p < pending.length; p++) {
+        reqs.push(pending[p].req);
       }
+      var responses;
+      try {
+        responses = UrlFetchApp.fetchAll(reqs);
+      } catch (e) {
+        if (attempt < maxRetries) {
+          continue;
+        }
+        for (var f = 0; f < pending.length; f++) {
+          writeJsonFile(pending[f].item.fileId, pending[f].item.data, pending[f].text);
+        }
+        return;
+      }
+      var nextPending = [];
+      for (var r = 0; r < responses.length; r++) {
+        var entry = pending[r];
+        var code = responses[r].getResponseCode();
+        if (code >= 200 && code < 300) {
+          continue;
+        }
+        if (isRetryableHttpCode_(code) && attempt < maxRetries) {
+          nextPending.push(entry);
+        } else {
+          writeJsonFile(entry.item.fileId, entry.item.data, entry.text);
+        }
+      }
+      pending = nextPending;
     }
   }
 

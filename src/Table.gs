@@ -11,8 +11,12 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   var ERR = DriveDBInternal_.ERROR_CODES;
   var cache = dbContext.cache;
   var lockTimeout = dbContext.options.lockTimeoutMs || DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS;
+  var lockMode = dbContext.options.locking === 'none' ? 'none' : 'script';
 
   function withLock_(fn) {
+    if (lockMode === 'none') {
+      return fn();
+    }
     var hasLockService = typeof LockService !== 'undefined' && LockService.getScriptLock;
     if (!hasLockService) {
       return fn();
@@ -75,24 +79,51 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       job: { fileId: info.metaFileId, serializedText: text },
       cacheKey: metaCacheKey_(),
       value: meta,
-      text: text
+      text: text,
+      isCommitPointer: true
     };
   }
 
+  /**
+   * Lightweight Two-Phase Commit (2PC):
+   *  Phase 1: write all shard and index files concurrently via writeJsonFilesBatch().
+   *  Phase 2: only after Phase 1 succeeds, commit _meta.json as the final pointer.
+   *  Cache is updated only after both phases succeed so uncommitted state is never exposed.
+   */
   function flushWriteBatch_(pending) {
-    var jobs = [];
-    var entries = [];
+    var dataJobs = [];
+    var dataEntries = [];
+    var metaEntries = [];
     for (var i = 0; i < pending.length; i++) {
-      if (pending[i]) {
-        jobs.push(pending[i].job);
-        entries.push(pending[i]);
+      var item = pending[i];
+      if (!item) continue;
+      if (item.isCommitPointer) {
+        metaEntries.push(item);
+      } else {
+        dataJobs.push(item.job);
+        dataEntries.push(item);
       }
     }
-    if (jobs.length === 0) return;
-    Storage.writeJsonFilesBatch(jobs);
-    for (var c = 0; c < entries.length; c++) {
-      var e = entries[c];
+    if (dataJobs.length === 0 && metaEntries.length === 0) return;
+
+    if (dataJobs.length > 0) {
+      Storage.writeJsonFilesBatch(dataJobs);
+    }
+    if (metaEntries.length > 0) {
+      var metaJobs = [];
+      for (var m = 0; m < metaEntries.length; m++) {
+        metaJobs.push(metaEntries[m].job);
+      }
+      Storage.writeJsonFilesBatch(metaJobs);
+    }
+
+    for (var c = 0; c < dataEntries.length; c++) {
+      var e = dataEntries[c];
       cache.set(e.cacheKey, e.value, undefined, e.text, true);
+    }
+    for (var mc = 0; mc < metaEntries.length; mc++) {
+      var me = metaEntries[mc];
+      cache.set(me.cacheKey, me.value, undefined, me.text, true);
     }
   }
 
