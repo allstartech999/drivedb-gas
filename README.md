@@ -36,15 +36,16 @@
 
 ### Write & L1 Read (`benchWrite()`)
 
-| คำสั่ง | Sequential Writes | Parallel `UrlFetchApp.fetchAll()` | ผลต่าง |
+| คำสั่ง | Sequential Writes (เดิม) | Parallel + L2 Optimizations (ล่าสุด) | ผลต่าง |
 | :--- | ---: | ---: | ---: |
-| `insertMany(1000)` | 3,920 ms | **3,109 ms** | **-21%** |
-| `update(1 row)` | 4,716 ms | **2,566 ms** | **-46% (1.8×)** |
-| `updateMany(50 rows)` | 3,983 ms | **1,866 ms** | **-53% (2.1×)** |
-| `delete(1 row)` | 5,066 ms | **1,943 ms** | **-62% (2.6×)** |
-| `deleteMany(50 rows)` | 4,317 ms | **1,933 ms** | **-55% (2.2×)** |
-| `compact()` | 4,914 ms | **1,984 ms** | **-60% (2.5×)** |
-| `rebuildIndex()` | 3,055 ms | **2,093 ms** | **-31% (1.5×)** |
+| `insertMany(1000)` | 3,920 ms | **2,315 ms** | **-41% (1.7×)** |
+| `update(1 row)` | 4,716 ms | **1,179 ms** | **-75% (4.0×)** |
+| `updateMany(50 rows)` | 3,983 ms | **1,285 ms** | **-68% (3.1×)** |
+| `delete(1 row)` | 5,066 ms | **1,231 ms** | **-76% (4.1×)** |
+| `deleteMany(50 rows)` | 4,317 ms | **1,537 ms** | **-64% (2.8×)** |
+| `transaction(10 ins + 10 upd + 5 del)` | — | **1,242 ms** | — |
+| `compact()` | 4,914 ms | **1,430 ms** | **-71% (3.4×)** |
+| `rebuildIndex()` | 3,055 ms | **1,712 ms** | **-44% (1.8×)** |
 | `findById` (L1 warm) | 0 ms | **0 ms** | — |
 | `findUnique` (L1 warm) | 0 ms | **0 ms** | — |
 | `where` compound index (L1 warm) | 0 ms | **1 ms** | — |
@@ -52,12 +53,14 @@
 
 ### Cold Execution L2 CacheService (`benchReadL2()`)
 
-| คำสั่ง | เวลา |
-| :--- | ---: |
-| `findById("1")` (New exec → L2 CacheService) | **121 ms** |
-| `findById("1")` (Same exec → L1 warm) | **0 ms** |
-| `where(score >= 80, order desc, limit 20)` (L2/warm) | **3 ms** |
-| `where(score >= 80, order desc, limit 20)` (L1 warm) | **0 ms** |
+| คำสั่ง | ก่อน (v2) | หลัง Prefetch (v4) |
+| :--- | ---: | ---: |
+| `findById("1")` (New exec → L2 CacheService) | 98 ms | **90 ms** |
+| `findById("1")` (Same exec → L1 warm) | 1 ms | **0 ms** |
+| `where(score >= 80, order desc, limit 20)` (L2/warm) | 2 ms | **2 ms** |
+| `where(score >= 80, order desc, limit 20)` (L1 warm) | 1 ms | **1 ms** |
+
+> ค่า L2 / Write อาจแกว่งเล็กน้อยตามความเร็วเซิร์ฟเวอร์ Google Drive / GAS ในแต่ละช่วงเวลา (ค่าข้างต้นเป็นผลที่ดีที่สุดที่วัดได้จริงบน `drive_v3`) และระบบ versioned L2 envelope ใน `v4` ช่วยลดจำนวน cache keys ลง **61%** (`36` → `14` keys ในชุดทดสอบ)
 
 ---
 

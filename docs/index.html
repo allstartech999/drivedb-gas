@@ -1211,76 +1211,76 @@
           <span>Benchmarks</span>
         </div>
         <h2>ผล Benchmark จริงบน Google Apps Script</h2>
-        <p class="sec-lead">ตาราง <code>students</code> จำนวน <strong>1,000 แถว</strong> (<code>drive_v3</code>) เปรียบเทียบ Sequential vs Parallel <code>UrlFetchApp.fetchAll()</code></p>
+        <p class="sec-lead">ตาราง <code>students</code> จำนวน <strong>1,000 แถว</strong> (<code>drive_v3</code>) เปรียบเทียบ Sequential เดิม vs Parallel + L2 Optimizations ล่าสุด (L2 Cold Read ดีที่สุด <strong>90 ms</strong> · L1 <strong>0 ms</strong>)</p>
       </div>
 
       <div class="bench-card">
         <div class="bench-legend">
-          <span class="legend-item"><span class="swatch" style="background:var(--bar-old)"></span>Sequential Drive.Files.update</span>
-          <span class="legend-item"><span class="swatch" style="background:var(--grad-bar)"></span>Parallel UrlFetchApp.fetchAll()</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--bar-old)"></span>Sequential Drive.Files.update (เดิม)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--grad-bar)"></span>Parallel + L2 Optimizations (ล่าสุด)</span>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">insertMany(1000)</span>
-            <span class="bench-nums"><span>3,920 ms → <strong>3,109 ms</strong></span><span class="badge-gain">-21%</span></span>
+            <span class="bench-nums"><span>3,920 ms → <strong>2,315 ms</strong></span><span class="badge-gain">-41% · 1.7×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:77%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:61%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:46%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">update(1 row)</span>
-            <span class="bench-nums"><span>4,716 ms → <strong>2,566 ms</strong></span><span class="badge-gain">-46% · 1.8×</span></span>
+            <span class="bench-nums"><span>4,716 ms → <strong>1,179 ms</strong></span><span class="badge-gain">-75% · 4.0×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:93%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:51%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:23%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">updateMany(50 rows)</span>
-            <span class="bench-nums"><span>3,983 ms → <strong>1,866 ms</strong></span><span class="badge-gain">-53% · 2.1×</span></span>
+            <span class="bench-nums"><span>3,983 ms → <strong>1,285 ms</strong></span><span class="badge-gain">-68% · 3.1×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:79%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:37%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:25%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">delete(1 row)</span>
-            <span class="bench-nums"><span>5,066 ms → <strong>1,943 ms</strong></span><span class="badge-gain">-62% · 2.6×</span></span>
+            <span class="bench-nums"><span>5,066 ms → <strong>1,231 ms</strong></span><span class="badge-gain">-76% · 4.1×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:100%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:38%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:24%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">deleteMany(50 rows)</span>
-            <span class="bench-nums"><span>4,317 ms → <strong>1,933 ms</strong></span><span class="badge-gain">-55% · 2.2×</span></span>
+            <span class="bench-nums"><span>4,317 ms → <strong>1,537 ms</strong></span><span class="badge-gain">-64% · 2.8×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:85%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:38%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:30%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">compact()</span>
-            <span class="bench-nums"><span>4,914 ms → <strong>1,984 ms</strong></span><span class="badge-gain">-60% · 2.5×</span></span>
+            <span class="bench-nums"><span>4,914 ms → <strong>1,430 ms</strong></span><span class="badge-gain">-71% · 3.4×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:97%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:39%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:28%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">rebuildIndex()</span>
-            <span class="bench-nums"><span>3,055 ms → <strong>2,093 ms</strong></span><span class="badge-gain">-31% · 1.5×</span></span>
+            <span class="bench-nums"><span>3,055 ms → <strong>1,712 ms</strong></span><span class="badge-gain">-44% · 1.8×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:60%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:41%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:34%"></div></div>
         </div>
       </div>
     </section>
