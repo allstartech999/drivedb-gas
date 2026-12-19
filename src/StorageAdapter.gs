@@ -7,6 +7,7 @@ var DriveDBInternal_ = DriveDBInternal_ || {};
 
 DriveDBInternal_.Storage = (function () {
   var driveV3Disabled_ = false;
+  var rootFolderIdCache_ = null;
 
   function hasDriveV3_() {
     if (driveV3Disabled_) return false;
@@ -331,6 +332,29 @@ DriveDBInternal_.Storage = (function () {
     return null;
   }
 
+  function getRootFolderId() {
+    if (rootFolderIdCache_) return rootFolderIdCache_;
+    if (hasDriveV3_()) {
+      try {
+        var res = Drive.Files.get('root', { fields: 'id' });
+        if (res && res.id) {
+          rootFolderIdCache_ = res.id;
+          return rootFolderIdCache_;
+        }
+      } catch (err) {
+        if (isDriveV3DisabledError_(err)) {
+          driveV3Disabled_ = true;
+        }
+      }
+    }
+    try {
+      rootFolderIdCache_ = DriveApp.getRootFolder().getId();
+      return rootFolderIdCache_;
+    } catch (e) {
+      return null;
+    }
+  }
+
   function getDriverName() {
     return hasDriveV3_() ? 'drive_v3' : 'drive_app';
   }
@@ -345,6 +369,7 @@ DriveDBInternal_.Storage = (function () {
     writeJsonFilesBatch: writeJsonFilesBatch,
     trashFile: trashFile,
     getFileParentId: getFileParentId,
+    getRootFolderId: getRootFolderId,
     getDriverName: getDriverName
   };
 })();

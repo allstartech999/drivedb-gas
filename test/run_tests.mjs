@@ -174,6 +174,9 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
           return { files: matched.map((m) => ({ id: m.id, name: m.name })) };
         },
         get: (id, opts) => {
+          if (id === 'root' && opts && opts.fields === 'id') {
+            return { id: rootId };
+          }
           assert.ok(files.has(id), `Drive.Files.get file not found: ${id}`);
           if (opts && opts.fields === 'parents') {
             const pid = files.get(id).parentId;
@@ -278,6 +281,7 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
   vm.runInContext(bundleCode, sandbox);
   return {
     DriveDB: sandbox.DriveDB,
+    sandbox,
     files,
     folders,
     cacheMap,
@@ -293,6 +297,7 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
 function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enableParallelFetch = false) {
   const {
     DriveDB,
+    sandbox,
     files,
     folders,
     cacheMap,
@@ -566,11 +571,71 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enable
   assert.equal(folders.get(rootOverrideDb.folderId).name, 'RootDB');
   setActiveSpreadsheet(null);
 
+  // 16. Standalone named DBs default inside "DriveDB" container folder instead of My Drive root
+  const defaultContainerFolder = folders.get(db.folderId);
+  assert.equal(defaultContainerFolder.name, 'DriveDB');
+  assert.equal(defaultContainerFolder.parentId, 'ROOT');
+
+  const standaloneNamed = DriveDB.connect('SchoolDB');
+  assert.equal(folders.get(standaloneNamed.folderId).name, 'SchoolDB');
+  assert.equal(folders.get(standaloneNamed.folderId).parentId, db.folderId);
+  assert.equal(DriveDB.connect('SchoolDB').folderId, standaloneNamed.folderId);
+
+  const standaloneCreated = DriveDB.create('CreatedDB');
+  assert.equal(folders.get(standaloneCreated.folderId).name, 'CreatedDB');
+  assert.equal(folders.get(standaloneCreated.folderId).parentId, db.folderId);
+
+  const standaloneRootOptIn = DriveDB.connect('ExplicitRootDB', { atRoot: true });
+  assert.equal(folders.get(standaloneRootOptIn.folderId).name, 'ExplicitRootDB');
+  assert.equal(folders.get(standaloneRootOptIn.folderId).parentId, 'ROOT');
+
+  // 17. Standalone script inside a Drive folder places DB beside the script file;
+  //     standalone script at My Drive root falls back to "DriveDB" container folder.
+  const prevScriptApp = sandbox.ScriptApp;
+  const standaloneProjFolderId = 'STANDALONE_PROJ_FLD';
+  const standaloneScriptId = 'STANDALONE_SCRIPT_FILE';
+  folders.set(standaloneProjFolderId, {
+    id: standaloneProjFolderId,
+    name: 'Standalone Project',
+    parentId: 'ROOT',
+    trashed: false
+  });
+  files.set(standaloneScriptId, {
+    id: standaloneScriptId,
+    name: 'MyScript',
+    parentId: standaloneProjFolderId,
+    content: '',
+    trashed: false
+  });
+  sandbox.ScriptApp = Object.assign({}, prevScriptApp || {}, {
+    getScriptId: () => standaloneScriptId
+  });
+  const besideScriptDb = DriveDB.connect('BesideScriptDB');
+  assert.equal(folders.get(besideScriptDb.folderId).parentId, standaloneProjFolderId);
+  assert.equal(folders.get(besideScriptDb.folderId).name, 'BesideScriptDB');
+
+  const besideScriptCreated = DriveDB.create('BesideCreatedDB');
+  assert.equal(folders.get(besideScriptCreated.folderId).parentId, standaloneProjFolderId);
+  assert.equal(folders.get(besideScriptCreated.folderId).name, 'BesideCreatedDB');
+
+  // Script sitting directly at My Drive root -> falls back to "DriveDB" container folder
+  files.get(standaloneScriptId).parentId = 'ROOT';
+  const rootScriptNamed = DriveDB.connect('RootScriptNamedDB');
+  assert.equal(folders.get(rootScriptNamed.folderId).parentId, db.folderId);
+  assert.equal(folders.get(rootScriptNamed.folderId).name, 'RootScriptNamedDB');
+
+  // Restore ScriptApp
+  if (prevScriptApp === undefined) {
+    delete sandbox.ScriptApp;
+  } else {
+    sandbox.ScriptApp = prevScriptApp;
+  }
+
   if (enableParallelFetch) {
     assert.ok(getParallelBatchCalls() >= 5, `Expected parallel fetchAll calls >= 5, got ${getParallelBatchCalls()}`);
   }
   console.log(
-    `PASS [${driverLabel}] - all 15 test groups passed! (cache keys: ${cacheMap.size}` +
+    `PASS [${driverLabel}] - all 17 test groups passed! (cache keys: ${cacheMap.size}` +
       (enableParallelFetch ? `, parallel batches: ${getParallelBatchCalls()}` : '') +
       ')'
   );

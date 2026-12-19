@@ -98,11 +98,11 @@ DriveDB/
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
 > **Library Script ID:** `1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3`  
-> **Version ล่าสุด:** `6` · **Identifier:** `DriveDB`
+> **Version ล่าสุด:** `7` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `6`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `7`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
@@ -121,7 +121,8 @@ node test/run_tests.mjs
 ```javascript
 // 1. Zero-Config:
 //    - ถ้าเรียกจากสคริปต์ที่ผูกกับ Google Sheet: สร้าง/เปิดโฟลเดอร์ "<ชื่อไฟล์ Sheet> - DB" ข้างไฟล์ Sheet อัตโนมัติ
-//    - ถ้าเรียกจาก Standalone script: หา/สร้างโฟลเดอร์ "DriveDB" ที่ My Drive (root) และจำ ID ใน Script Properties
+//    - ถ้าเรียกจาก Standalone script ที่อยู่ในโฟลเดอร์: สร้าง/เปิดโฟลเดอร์ DB ข้างไฟล์ Apps Script อัตโนมัติ
+//    - ถ้า Standalone script อยู่ที่ My Drive (root) หรือหาโฟลเดอร์แม่ไม่ได้: เก็บไว้ในโฟลเดอร์ "DriveDB/" (ไม่วาง DB อื่นกระจัดกระจายที่ root)
 const db = DriveDB.connect();
 
 // 2. ส่งชื่อโฟลเดอร์ / Folder ID / Google Drive URL ได้หมด
@@ -143,7 +144,7 @@ const db7 = DriveDB.create('MyAppDB', 'PARENT_FOLDER_ID');
 | `lockTimeoutMs` | `15000` | เวลารอ `LockService` ก่อนโยน `LOCK_TIMEOUT` |
 | `byName` | `false` | บังคับให้ `connect(str, { byName: true })` ค้นหาตามชื่อโฟลเดอร์ |
 | `parentFolderId` | `null` | โฟลเดอร์แม่สำหรับ `connect()` / `connectByName()` / `create()` |
-| `atRoot` | `false` | ตั้งเป็น `true` เพื่อบังคับสร้างที่ My Drive (root) แม้รันจาก Sheet-bound script |
+| `atRoot` | `false` | ตั้งเป็น `true` เพื่อบังคับสร้างที่ My Drive (root) แม้รันจาก Sheet-bound หรือ Standalone script |
 
 ### ตัวอย่างเริ่มต้นสำหรับ Google Sheet (Connect → Insert → แสดงผลใน Sheet)
 ```javascript

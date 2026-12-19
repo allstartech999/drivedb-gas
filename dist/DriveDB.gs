@@ -133,6 +133,7 @@ var DriveDB = (function () {
 
   DriveDBInternal_.Storage = (function () {
     var driveV3Disabled_ = false;
+    var rootFolderIdCache_ = null;
 
     function hasDriveV3_() {
       if (driveV3Disabled_) return false;
@@ -457,6 +458,29 @@ var DriveDB = (function () {
       return null;
     }
 
+    function getRootFolderId() {
+      if (rootFolderIdCache_) return rootFolderIdCache_;
+      if (hasDriveV3_()) {
+        try {
+          var res = Drive.Files.get('root', { fields: 'id' });
+          if (res && res.id) {
+            rootFolderIdCache_ = res.id;
+            return rootFolderIdCache_;
+          }
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          }
+        }
+      }
+      try {
+        rootFolderIdCache_ = DriveApp.getRootFolder().getId();
+        return rootFolderIdCache_;
+      } catch (e) {
+        return null;
+      }
+    }
+
     function getDriverName() {
       return hasDriveV3_() ? 'drive_v3' : 'drive_app';
     }
@@ -471,6 +495,7 @@ var DriveDB = (function () {
       writeJsonFilesBatch: writeJsonFilesBatch,
       trashFile: trashFile,
       getFileParentId: getFileParentId,
+      getRootFolderId: getRootFolderId,
       getDriverName: getDriverName
     };
   })();
@@ -2805,16 +2830,85 @@ var DriveDB = (function () {
   };
 
   /**
+   * Try to get the parent folder ID of the currently running standalone Apps Script file.
+   * Returns null if unavailable, inaccessible, or if the script sits directly at My Drive root.
+   * @returns {string|null}
+   */
+  DriveDBInternal_.getScriptParentFolderId_ = function () {
+    if (typeof ScriptApp === 'undefined' || !ScriptApp || typeof ScriptApp.getScriptId !== 'function') {
+      return null;
+    }
+    try {
+      var scriptId = ScriptApp.getScriptId();
+      if (!scriptId) return null;
+      var parentId = DriveDBInternal_.Storage.getFileParentId(scriptId);
+      if (!parentId) return null;
+      var rootId = DriveDBInternal_.Storage.getRootFolderId
+        ? DriveDBInternal_.Storage.getRootFolderId()
+        : null;
+      if (rootId && parentId === rootId) {
+        return null;
+      }
+      return parentId;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  /**
+   * Ensure the default container folder ("DriveDB") exists at My Drive root
+   * so standalone databases are grouped inside one folder instead of cluttering My Drive root.
+   * @returns {string} Folder ID of the default container folder
+   */
+  DriveDBInternal_.ensureDefaultContainerFolder_ = function () {
+    var containerName = DriveDBInternal_.DEFAULT_DB_NAME;
+    var existing = DriveDBInternal_.Storage.findFolderByName(containerName, null);
+    if (existing) return existing.id;
+    var created = DriveDBInternal_.Storage.createFolder(containerName, null);
+    return created.id;
+  };
+
+  /**
+   * Resolve the default parent folder for a standalone Apps Script project:
+   *   1. If the Apps Script file itself sits inside a subfolder (not My Drive root), place DB beside it.
+   *   2. Otherwise, fall back to the shared "DriveDB" container folder at My Drive root
+   *      (without double-nesting if dbName is already "DriveDB").
+   * @param {string} dbName
+   * @returns {string|null}
+   */
+  DriveDBInternal_.resolveStandaloneParentId_ = function (dbName) {
+    var scriptParentId = DriveDBInternal_.getScriptParentFolderId_();
+    if (scriptParentId) {
+      return scriptParentId;
+    }
+    if (dbName === DriveDBInternal_.DEFAULT_DB_NAME) {
+      return null;
+    }
+    return DriveDBInternal_.ensureDefaultContainerFolder_();
+  };
+
+  /**
    * Create a new DriveDB database folder in Google Drive.
+   * When parentFolderId is omitted and options.atRoot is not true:
+   *   - Standalone script inside a Drive folder: places DB beside the script file.
+   *   - Standalone script at My Drive root (or parent unavailable): places non-default DB names
+   *     inside the default "DriveDB" container folder instead of My Drive root.
    * @param {string} name Database folder name
    * @param {string=} parentFolderId Optional parent Google Drive folder ID
-   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000, atRoot: false })
    * @returns {Object} DriveDB instance
    */
   function create(name, parentFolderId, options) {
+    var opts = options || {};
     var dbName = name || DriveDBInternal_.DEFAULT_DB_NAME;
-    var folder = DriveDBInternal_.Storage.createFolder(dbName, parentFolderId);
-    return DriveDBInternal_.buildDbHandle_(folder.id, options);
+    var resolvedParentId = parentFolderId
+      ? DriveDBInternal_.extractFolderId_(String(parentFolderId).trim()) || String(parentFolderId).trim()
+      : null;
+    if (!resolvedParentId && opts.atRoot !== true) {
+      resolvedParentId = DriveDBInternal_.resolveStandaloneParentId_(dbName);
+    }
+    var folder = DriveDBInternal_.Storage.createFolder(dbName, resolvedParentId);
+    return DriveDBInternal_.buildDbHandle_(folder.id, opts);
   }
 
   /**
@@ -2901,15 +2995,20 @@ var DriveDB = (function () {
   };
 
   DriveDBInternal_.connectByName_ = function (name, parentFolderId, options, customPropKey, useDocProps) {
+    var opts = options || {};
     var dbName = String(name || DriveDBInternal_.DEFAULT_DB_NAME).trim();
     var parentId = parentFolderId
       ? DriveDBInternal_.extractFolderId_(String(parentFolderId).trim()) || String(parentFolderId).trim()
       : null;
+    var forceRoot = opts.atRoot === true;
+    var useStandaloneAutoParent = !parentId && !forceRoot && !useDocProps;
+
+    var propScope = parentId || (forceRoot ? 'root' : useStandaloneAutoParent ? 'auto' : 'root');
     var propKey =
       customPropKey ||
       (dbName === DriveDBInternal_.DEFAULT_DB_NAME && !parentId
         ? DriveDBInternal_.DEFAULT_PROP_KEY
-        : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + (parentId || 'root') + ':' + dbName);
+        : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + propScope + ':' + dbName);
 
     var props = DriveDBInternal_.getPropsStore_(Boolean(useDocProps));
 
@@ -2917,7 +3016,7 @@ var DriveDB = (function () {
       var savedId = props.getProperty(propKey);
       if (savedId) {
         try {
-          return openById(savedId, options);
+          return openById(savedId, opts);
         } catch (err) {
           if (!DriveDBInternal_.isAccessOrNotFoundError_(err)) {
             throw err;
@@ -2927,10 +3026,14 @@ var DriveDB = (function () {
       }
     }
 
-    var existing = DriveDBInternal_.Storage.findFolderByName(dbName, parentId);
+    var resolvedParentId = useStandaloneAutoParent
+      ? DriveDBInternal_.resolveStandaloneParentId_(dbName)
+      : parentId;
+
+    var existing = DriveDBInternal_.Storage.findFolderByName(dbName, resolvedParentId);
     var db = existing
-      ? openById(existing.id, options)
-      : create(dbName, parentId, options);
+      ? openById(existing.id, opts)
+      : create(dbName, resolvedParentId, opts);
 
     if (props) {
       props.setProperty(propKey, db.folderId);
