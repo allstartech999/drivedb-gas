@@ -53,15 +53,11 @@ DriveDBInternal_.clone = function (val) {
 };
 
 /**
- * Measure UTF-8 byte length safely in GAS (no Buffer).
+ * Measure UTF-8 byte length in pure JS (avoids slow V8 <-> Java bridge in GAS Utilities.newBlob).
  * @param {string} str
  * @returns {number}
  */
 DriveDBInternal_.byteLength = function (str) {
-  if (typeof Utilities !== 'undefined' && Utilities.newBlob) {
-    return Utilities.newBlob(str).getBytes().length;
-  }
-  // Fallback estimation for non-GAS test environments
   var len = 0;
   for (var i = 0; i < str.length; i++) {
     var code = str.charCodeAt(i);
@@ -73,6 +69,22 @@ DriveDBInternal_.byteLength = function (str) {
     } else len += 3;
   }
   return len;
+};
+
+/**
+ * Shallow-clone a plain object (much faster than JSON round-trip for flat records).
+ * @param {Object} obj
+ * @returns {Object}
+ */
+DriveDBInternal_.shallowClone = function (obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  var out = {};
+  var keys = Object.keys(obj);
+  for (var i = 0; i < keys.length; i++) {
+    var k = keys[i];
+    out[k] = obj[k];
+  }
+  return out;
 };
 
 /**

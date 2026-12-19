@@ -12,13 +12,51 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
   var opts = options || {};
   var manifestFileId = null;
   var manifestCache = null;
+  var cacheEnabled = opts.cache !== false;
+  var manifestCacheKey = 'ddb:manifest:' + rootFolderId;
+
+  function readManifestFromL2_() {
+    if (!cacheEnabled || typeof CacheService === 'undefined' || !CacheService.getScriptCache) {
+      return null;
+    }
+    try {
+      var raw = CacheService.getScriptCache().get(manifestCacheKey);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.manifest && parsed.fileId) return parsed;
+    } catch (e) {
+      // ignore cache errors
+    }
+    return null;
+  }
+
+  function writeManifestToL2_(fileId, manifest) {
+    if (!cacheEnabled || typeof CacheService === 'undefined' || !CacheService.getScriptCache) {
+      return;
+    }
+    try {
+      var payload = JSON.stringify({ fileId: fileId, manifest: manifest });
+      if (DriveDBInternal_.byteLength(payload) <= DriveDBInternal_.CACHE_CHUNK_BYTES) {
+        CacheService.getScriptCache().put(manifestCacheKey, payload, DriveDBInternal_.CACHE_TTL_SEC);
+      }
+    } catch (e) {
+      // ignore cache errors
+    }
+  }
 
   function ensureManifest_() {
     if (manifestCache) return manifestCache;
+    var cached = readManifestFromL2_();
+    if (cached) {
+      manifestFileId = cached.fileId;
+      manifestCache = cached.manifest;
+      return manifestCache;
+    }
     var existing = Storage.findFileByName(DriveDBInternal_.MANIFEST_FILE, rootFolderId);
     if (existing) {
       manifestFileId = existing.id;
       manifestCache = Storage.readJsonFile(existing.id);
+      writeManifestToL2_(manifestFileId, manifestCache);
       return manifestCache;
     }
     var tablesFolder = Storage.findFolderByName(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
@@ -37,12 +75,14 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
     var created = Storage.createJsonFile(DriveDBInternal_.MANIFEST_FILE, rootFolderId, manifest);
     manifestFileId = created.id;
     manifestCache = manifest;
+    writeManifestToL2_(manifestFileId, manifestCache);
     return manifestCache;
   }
 
   function saveManifest_() {
     manifestCache.updatedAt = DriveDBInternal_.nowIso();
     Storage.writeJsonFile(manifestFileId, manifestCache);
+    writeManifestToL2_(manifestFileId, manifestCache);
   }
 
   var initialManifest = ensureManifest_();
@@ -95,6 +135,12 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
       }
 
       var tableFolder = Storage.createFolder(name, manifest.tablesFolderId);
+      var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
+        pk: {},
+        unique: {},
+        inverted: {},
+        range: {}
+      });
       var meta = {
         table: name,
         schemaVersion: 1,
@@ -105,20 +151,12 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
         nextSeqId: 0,
         shards: {},
         shardVersions: {},
-        indexFiles: {},
+        indexFiles: { bundle: bundleFile.id },
+        indexVersions: { bundle: 1 },
         createdAt: DriveDBInternal_.nowIso(),
         updatedAt: DriveDBInternal_.nowIso()
       };
       var metaFile = Storage.createJsonFile('_meta.json', tableFolder.id, meta);
-      var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
-        pk: {},
-        unique: {},
-        inverted: {},
-        range: {}
-      });
-      meta.indexFiles.bundle = bundleFile.id;
-      meta.indexVersions = { bundle: 1 };
-      Storage.writeJsonFile(metaFile.id, meta);
 
       manifest.tables[name] = {
         folderId: tableFolder.id,

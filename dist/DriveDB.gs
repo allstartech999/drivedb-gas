@@ -65,15 +65,11 @@ var DriveDB = (function () {
   };
 
   /**
-   * Measure UTF-8 byte length safely in GAS (no Buffer).
+   * Measure UTF-8 byte length in pure JS (avoids slow V8 <-> Java bridge in GAS Utilities.newBlob).
    * @param {string} str
    * @returns {number}
    */
   DriveDBInternal_.byteLength = function (str) {
-    if (typeof Utilities !== 'undefined' && Utilities.newBlob) {
-      return Utilities.newBlob(str).getBytes().length;
-    }
-    // Fallback estimation for non-GAS test environments
     var len = 0;
     for (var i = 0; i < str.length; i++) {
       var code = str.charCodeAt(i);
@@ -85,6 +81,22 @@ var DriveDB = (function () {
       } else len += 3;
     }
     return len;
+  };
+
+  /**
+   * Shallow-clone a plain object (much faster than JSON round-trip for flat records).
+   * @param {Object} obj
+   * @returns {Object}
+   */
+  DriveDBInternal_.shallowClone = function (obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    var out = {};
+    var keys = Object.keys(obj);
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      out[k] = obj[k];
+    }
+    return out;
   };
 
   /**
@@ -330,13 +342,17 @@ var DriveDB = (function () {
      */
     function splitIntoChunks_(str) {
       var maxBytes = DriveDBInternal_.CACHE_CHUNK_BYTES;
+      var step = Math.floor(maxBytes / 3);
+      // Fast path: BMP chars take at most 3 bytes each, so length <= step guarantees fit
+      if (str.length <= step) {
+        return [str];
+      }
       if (DriveDBInternal_.byteLength(str) <= maxBytes) {
         return [str];
       }
       var chunks = [];
       // Conservative char step (~3 bytes/char for Thai/Unicode safety, then trim if needed)
       var pos = 0;
-      var step = Math.floor(maxBytes / 3);
       while (pos < str.length) {
         var end = Math.min(pos + step, str.length);
         var slice = str.slice(pos, end);
@@ -350,19 +366,14 @@ var DriveDB = (function () {
       return chunks;
     }
 
-    function get(key) {
-      if (!isEnabled) return null;
-      var fullKey = makeKey_(key);
-      if (Object.prototype.hasOwnProperty.call(ram, fullKey)) {
-        return DriveDBInternal_.clone(ram[fullKey]);
-      }
+    function loadFromL2_(fullKey) {
       var cache = getScriptCache_();
-      if (!cache) return null;
+      if (!cache) return undefined;
       try {
         var metaRaw = cache.get(fullKey + ':m');
-        if (!metaRaw) return null;
+        if (!metaRaw) return undefined;
         var count = parseInt(metaRaw, 10);
-        if (!count || count < 1) return null;
+        if (!count || count < 1) return undefined;
         var keys = [];
         for (var i = 0; i < count; i++) {
           keys.push(fullKey + ':' + i);
@@ -372,38 +383,65 @@ var DriveDB = (function () {
         for (var j = 0; j < count; j++) {
           var part = parts[keys[j]];
           if (part === undefined || part === null) {
-            return null; // evicted chunk -> treat as cache miss
+            return undefined; // evicted chunk -> treat as cache miss
           }
           joined += part;
         }
         var parsed = JSON.parse(joined);
         ram[fullKey] = parsed;
-        return DriveDBInternal_.clone(parsed);
+        return parsed;
       } catch (e) {
-        return null;
+        return undefined;
       }
+    }
+
+    /**
+     * Read-only internal cache lookup returning the L1 RAM reference directly (zero clone).
+     * Callers MUST NOT mutate the returned object.
+     */
+    function getRef(key) {
+      if (!isEnabled) return null;
+      var fullKey = makeKey_(key);
+      if (Object.prototype.hasOwnProperty.call(ram, fullKey)) {
+        return ram[fullKey];
+      }
+      var loaded = loadFromL2_(fullKey);
+      return loaded === undefined ? null : loaded;
+    }
+
+    function get(key) {
+      var val = getRef(key);
+      return val === null ? null : DriveDBInternal_.clone(val);
     }
 
     function set(key, value, ttlSec) {
       if (!isEnabled) return;
       var fullKey = makeKey_(key);
-      ram[fullKey] = DriveDBInternal_.clone(value);
+      var text = null;
       var cache = getScriptCache_();
-      if (!cache) return;
-      try {
-        var text = JSON.stringify(value);
-        var chunks = splitIntoChunks_(text);
-        // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
-        if (chunks.length > 25) return;
-        var map = {};
-        map[fullKey + ':m'] = String(chunks.length);
-        for (var i = 0; i < chunks.length; i++) {
-          map[fullKey + ':' + i] = chunks[i];
+      if (cache) {
+        try {
+          text = JSON.stringify(value);
+          // Reuse the single stringify for L1 isolation when L2 is active
+          ram[fullKey] = JSON.parse(text);
+          var chunks = splitIntoChunks_(text);
+          // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
+          if (chunks.length <= 25) {
+            var map = {};
+            map[fullKey + ':m'] = String(chunks.length);
+            for (var i = 0; i < chunks.length; i++) {
+              map[fullKey + ':' + i] = chunks[i];
+            }
+            cache.putAll(map, ttlSec || DriveDBInternal_.CACHE_TTL_SEC);
+          }
+        } catch (e) {
+          if (!Object.prototype.hasOwnProperty.call(ram, fullKey)) {
+            ram[fullKey] = DriveDBInternal_.clone(value);
+          }
         }
-        cache.putAll(map, ttlSec || DriveDBInternal_.CACHE_TTL_SEC);
-      } catch (e) {
-        // Cache failure must never break DB operations
+        return;
       }
+      ram[fullKey] = DriveDBInternal_.clone(value);
     }
 
     function remove(key) {
@@ -432,6 +470,7 @@ var DriveDB = (function () {
 
     return {
       get: get,
+      getRef: getRef,
       set: set,
       remove: remove,
       clearRam: clearRam
@@ -744,10 +783,10 @@ var DriveDB = (function () {
       return 't:' + tableName + ':meta';
     }
 
-    function loadMeta_(forceFresh) {
+    function loadMeta_(forceFresh, readOnly) {
       var info = getTableInfo_();
       if (!forceFresh) {
-        var cached = cache.get(metaCacheKey_());
+        var cached = readOnly ? cache.getRef(metaCacheKey_()) : cache.get(metaCacheKey_());
         if (cached) return cached;
       }
       var meta = Storage.readJsonFile(info.metaFileId);
@@ -796,7 +835,7 @@ var DriveDB = (function () {
       return b;
     }
 
-    function loadBundle_(meta, schema, forceFresh) {
+    function loadBundle_(meta, schema, forceFresh, readOnly) {
       var info = getTableInfo_();
       var fileId = meta.indexFiles.bundle;
       if (!fileId) {
@@ -831,8 +870,10 @@ var DriveDB = (function () {
         return migrated;
       }
       if (!forceFresh) {
-        var cached = cache.get(idxCacheKey_(meta, 'bundle'));
-        if (cached !== null) return ensureBundleShape_(cached, schema);
+        var cached = readOnly
+          ? cache.getRef(idxCacheKey_(meta, 'bundle'))
+          : cache.get(idxCacheKey_(meta, 'bundle'));
+        if (cached !== null) return readOnly ? cached : ensureBundleShape_(cached, schema);
       }
       var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
       cache.set(idxCacheKey_(meta, 'bundle'), data);
@@ -865,7 +906,13 @@ var DriveDB = (function () {
       return defaultVal;
     }
 
-    function loadShard_(meta, shardNo, forceFresh) {
+    function unwrapShard_(raw) {
+      if (Array.isArray(raw)) return raw;
+      if (raw && Array.isArray(raw.rows)) return raw.rows;
+      return [];
+    }
+
+    function loadShard_(meta, shardNo, forceFresh, readOnly) {
       var shardKey = String(shardNo);
       var fileId = meta.shards[shardKey];
       if (!fileId) {
@@ -873,10 +920,10 @@ var DriveDB = (function () {
       }
       var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
       if (!forceFresh) {
-        var cached = cache.get(cKey);
-        if (cached !== null) return cached;
+        var cached = readOnly ? cache.getRef(cKey) : cache.get(cKey);
+        if (cached !== null) return unwrapShard_(cached);
       }
-      var rows = Storage.readJsonFile(fileId);
+      var rows = unwrapShard_(Storage.readJsonFile(fileId));
       cache.set(cKey, rows);
       return rows;
     }
@@ -884,12 +931,14 @@ var DriveDB = (function () {
     function saveShard_(meta, shardNo, rows) {
       var info = getTableInfo_();
       var shardKey = String(shardNo);
+      // Wrap rows in an object so GAS Drive v3 alt=media never throws Response Code: 200 on top-level arrays
+      var payload = { _s: 1, rows: rows };
       if (!meta.shards[shardKey]) {
-        var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, rows);
+        var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, payload);
         meta.shards[shardKey] = created.id;
         meta.shardVersions[shardKey] = 1;
       } else {
-        Storage.writeJsonFile(meta.shards[shardKey], rows);
+        Storage.writeJsonFile(meta.shards[shardKey], payload);
         meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
       }
       var cKey = 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey];
@@ -963,19 +1012,19 @@ var DriveDB = (function () {
         }
         return picked;
       }
-      var copy = DriveDBInternal_.clone(row);
+      var copy = DriveDBInternal_.shallowClone(row);
       delete copy._d;
       return copy;
     }
 
-    function loadAllActiveRows_(meta, pkIdx, forceFresh) {
+    function loadAllActiveRows_(meta, pkIdx, forceFresh, readOnly) {
       var rows = [];
       var shardNos = Object.keys(meta.shards);
       shardNos.sort(function (a, b) {
         return Number(a) - Number(b);
       });
       for (var s = 0; s < shardNos.length; s++) {
-        var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh);
+        var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh, readOnly);
         for (var r = 0; r < shardRows.length; r++) {
           if (!shardRows[r]._d) rows.push(shardRows[r]);
         }
@@ -983,7 +1032,7 @@ var DriveDB = (function () {
       return rows;
     }
 
-    function fetchRowsByIds_(meta, pkIdx, ids) {
+    function fetchRowsByIds_(meta, pkIdx, ids, readOnly) {
       var byShard = {};
       for (var i = 0; i < ids.length; i++) {
         var loc = pkIdx[String(ids[i])];
@@ -997,7 +1046,7 @@ var DriveDB = (function () {
       var shardKeys = Object.keys(byShard);
       for (var s = 0; s < shardKeys.length; s++) {
         var shardNo = Number(shardKeys[s]);
-        var shardRows = loadShard_(meta, shardNo, false);
+        var shardRows = loadShard_(meta, shardNo, false, readOnly);
         var positions = byShard[shardKeys[s]];
         for (var p = 0; p < positions.length; p++) {
           var row = shardRows[positions[p]];
@@ -1056,6 +1105,7 @@ var DriveDB = (function () {
         var dirtyShards = {};
         dirtyShards[shardNo] = activeShard;
 
+        var dirtyRangeFields = {};
         var inserted = [];
         for (var i = 0; i < records.length; i++) {
           var doc = applyDefaultsAndValidate_(records[i], schema, meta, true);
@@ -1091,11 +1141,21 @@ var DriveDB = (function () {
           }
           for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
             var rf = schema.rangeIndexes[rg];
-            Idx.rangeInsert(indexes.range[rf], doc[rf], id);
+            var cVal = Idx.toComparable(doc[rf]);
+            if (cVal !== null) {
+              indexes.range[rf].push([cVal, id]);
+              dirtyRangeFields[rf] = true;
+            }
           }
 
           meta.rowCount = (meta.rowCount || 0) + 1;
           inserted.push(stripInternal_(doc));
+        }
+
+        // Sort each modified range index once: O(N log N) instead of O(N^2) splice inserts
+        var rangeKeys = Object.keys(dirtyRangeFields);
+        for (var rk = 0; rk < rangeKeys.length; rk++) {
+          indexes.range[rangeKeys[rk]].sort(Idx.comparePair);
         }
 
         meta.activeShard = shardNo;
@@ -1121,11 +1181,13 @@ var DriveDB = (function () {
 
     function findById(id, options) {
       if (id === undefined || id === null) return null;
-      var meta = loadMeta_(false);
-      var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
-      var loc = pk[String(id)];
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(false, true);
+      var bundle = loadBundle_(meta, schema, false, true);
+      var loc = bundle.pk && bundle.pk[String(id)];
       if (!loc) return null;
-      var shardRows = loadShard_(meta, loc[0], false);
+      var shardRows = loadShard_(meta, loc[0], false, true);
       var row = shardRows[loc[1]];
       if (!row || row._d) return null;
       return stripInternal_(row, options && options.select ? options.select : null);
@@ -1135,11 +1197,17 @@ var DriveDB = (function () {
       var info = getTableInfo_();
       var schema = getSchema_(info);
       if (schema.unique.indexOf(field) !== -1) {
-        var meta = loadMeta_(false);
-        var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+        var meta = loadMeta_(false, true);
+        var bundle = loadBundle_(meta, schema, false, true);
+        var uIdx = (bundle.unique && bundle.unique[field]) || {};
         var id = uIdx[Idx.toKey(value)];
         if (!id) return null;
-        return findById(id, options);
+        var loc = bundle.pk && bundle.pk[String(id)];
+        if (!loc) return null;
+        var shardRows = loadShard_(meta, loc[0], false, true);
+        var row = shardRows[loc[1]];
+        if (!row || row._d) return null;
+        return stripInternal_(row, options && options.select ? options.select : null);
       }
       var filter = {};
       filter[field] = value;
@@ -1149,8 +1217,12 @@ var DriveDB = (function () {
     function where(filter, options) {
       var info = getTableInfo_();
       var schema = getSchema_(info);
-      var meta = loadMeta_(false);
-      var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
+      var meta = loadMeta_(false, true);
+      var bundle = loadBundle_(meta, schema, false, true);
+      var pk = bundle.pk || {};
+      var uniqueMap = bundle.unique || {};
+      var invertedMap = bundle.inverted || {};
+      var rangeMap = bundle.range || {};
       var filterObj = filter || {};
       var fields = Object.keys(filterObj);
 
@@ -1167,7 +1239,7 @@ var DriveDB = (function () {
         }
 
         if (schema.unique.indexOf(field) !== -1 && (typeof val !== 'object' || val === null)) {
-          var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+          var uIdx = uniqueMap[field] || {};
           var uid = uIdx[Idx.toKey(val)];
           candidateLists.push(uid ? [String(uid)] : []);
           continue;
@@ -1175,7 +1247,7 @@ var DriveDB = (function () {
 
         if (schema.indexes.indexOf(field) !== -1) {
           if (val !== null && typeof val === 'object' && Array.isArray(val.in)) {
-            var invIdxIn = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+            var invIdxIn = invertedMap[field] || {};
             var unionSet = {};
             for (var k = 0; k < val.in.length; k++) {
               var idsForVal = invIdxIn[Idx.toKey(val.in[k])] || [];
@@ -1186,7 +1258,7 @@ var DriveDB = (function () {
             candidateLists.push(Object.keys(unionSet));
             continue;
           } else if (typeof val !== 'object' || val === null) {
-            var invIdx = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+            var invIdx = invertedMap[field] || {};
             candidateLists.push((invIdx[Idx.toKey(val)] || []).slice());
             continue;
           }
@@ -1198,7 +1270,7 @@ var DriveDB = (function () {
           typeof val === 'object' &&
           (val.gt !== undefined || val.gte !== undefined || val.lt !== undefined || val.lte !== undefined)
         ) {
-          var rIdx = loadIndex_(meta, 'r_' + field, '_idx_r_' + field + '.json', [], false);
+          var rIdx = rangeMap[field] || [];
           candidateLists.push(Idx.rangeQuery(rIdx, val));
         }
       }
@@ -1206,22 +1278,27 @@ var DriveDB = (function () {
       var candidateIds = candidateLists.length > 0 ? Idx.intersectIds(candidateLists) : null;
       var rows;
       if (candidateIds !== null) {
-        rows = fetchRowsByIds_(meta, pk, candidateIds);
+        if (candidateIds.length === 0) return [];
+        rows = fetchRowsByIds_(meta, pk, candidateIds, true);
       } else {
-        rows = loadAllActiveRows_(meta, pk, false);
+        rows = loadAllActiveRows_(meta, pk, false, true);
       }
+
+      var canEarlyExit = !(options && options.orderBy) && options && options.limit !== undefined;
+      var targetLen = canEarlyExit ? ((options.offset || 0) + options.limit) : Infinity;
 
       var matched = [];
       for (var r = 0; r < rows.length; r++) {
         if (Idx.matchesFilter(rows[r], filterObj)) {
           matched.push(rows[r]);
+          if (matched.length >= targetLen) break;
         }
       }
       return applySortSlice_(matched, options);
     }
 
     function findOne(filter, options) {
-      var opts = DriveDBInternal_.clone(options || {});
+      var opts = options ? DriveDBInternal_.shallowClone(options) : {};
       opts.limit = 1;
       var res = where(filter, opts);
       return res.length > 0 ? res[0] : null;
@@ -1229,7 +1306,7 @@ var DriveDB = (function () {
 
     function count(filter) {
       if (!filter || Object.keys(filter).length === 0) {
-        return loadMeta_(false).rowCount || 0;
+        return loadMeta_(false, true).rowCount || 0;
       }
       return where(filter).length;
     }
@@ -1422,9 +1499,14 @@ var DriveDB = (function () {
             }
             for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
               var rf = schema.rangeIndexes[rg2];
-              Idx.rangeInsert(range[rf], row[rf], id);
+              var rcVal = Idx.toComparable(row[rf]);
+              if (rcVal !== null) range[rf].push([rcVal, id]);
             }
           }
+        }
+
+        for (var rgSort = 0; rgSort < schema.rangeIndexes.length; rgSort++) {
+          range[schema.rangeIndexes[rgSort]].sort(Idx.comparePair);
         }
 
         meta.rowCount = activeCount;
@@ -1447,18 +1529,32 @@ var DriveDB = (function () {
         var shardNos = Object.keys(meta.shards).sort(function (a, b) {
           return Number(a) - Number(b);
         });
+        var existingShardRows = {};
+        var shardDirty = {};
         for (var s = 0; s < shardNos.length; s++) {
-          var rows = loadShard_(meta, Number(shardNos[s]), false);
+          var sNo = Number(shardNos[s]);
+          var rows = loadShard_(meta, sNo, false, true);
+          existingShardRows[sNo] = rows;
+          var hasTombstone = false;
           for (var r = 0; r < rows.length; r++) {
-            if (!rows[r]._d) allRows.push(rows[r]);
+            if (rows[r]._d) hasTombstone = true;
+            else allRows.push(rows[r]);
           }
+          shardDirty[sNo] = hasTombstone;
         }
 
         var bundle = ensureBundleShape_({}, schema);
         var newShardCount = Math.max(1, Math.ceil(allRows.length / schema.shardSize));
+        var shifted = false;
         for (var n = 1; n <= newShardCount; n++) {
           var chunk = allRows.slice((n - 1) * schema.shardSize, n * schema.shardSize);
-          saveShard_(meta, n, chunk);
+          var prevRows = existingShardRows[n];
+          // Skip rewriting shards that stayed identical (no prior shift, no tombstones, same length)
+          var unchanged = !shifted && !shardDirty[n] && prevRows && prevRows.length === chunk.length;
+          if (!unchanged) {
+            saveShard_(meta, n, chunk);
+            shifted = true;
+          }
           for (var pos = 0; pos < chunk.length; pos++) {
             var row = chunk[pos];
             var id = String(row[schema.primaryKey]);
@@ -1473,9 +1569,14 @@ var DriveDB = (function () {
             }
             for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
               var rf = schema.rangeIndexes[rg2];
-              Idx.rangeInsert(bundle.range[rf], row[rf], id);
+              var ccVal = Idx.toComparable(row[rf]);
+              if (ccVal !== null) bundle.range[rf].push([ccVal, id]);
             }
           }
+        }
+
+        for (var crg = 0; crg < schema.rangeIndexes.length; crg++) {
+          bundle.range[schema.rangeIndexes[crg]].sort(Idx.comparePair);
         }
 
         // Trash unused trailing shards
@@ -1651,13 +1752,51 @@ var DriveDB = (function () {
     var opts = options || {};
     var manifestFileId = null;
     var manifestCache = null;
+    var cacheEnabled = opts.cache !== false;
+    var manifestCacheKey = 'ddb:manifest:' + rootFolderId;
+
+    function readManifestFromL2_() {
+      if (!cacheEnabled || typeof CacheService === 'undefined' || !CacheService.getScriptCache) {
+        return null;
+      }
+      try {
+        var raw = CacheService.getScriptCache().get(manifestCacheKey);
+        if (!raw) return null;
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.manifest && parsed.fileId) return parsed;
+      } catch (e) {
+        // ignore cache errors
+      }
+      return null;
+    }
+
+    function writeManifestToL2_(fileId, manifest) {
+      if (!cacheEnabled || typeof CacheService === 'undefined' || !CacheService.getScriptCache) {
+        return;
+      }
+      try {
+        var payload = JSON.stringify({ fileId: fileId, manifest: manifest });
+        if (DriveDBInternal_.byteLength(payload) <= DriveDBInternal_.CACHE_CHUNK_BYTES) {
+          CacheService.getScriptCache().put(manifestCacheKey, payload, DriveDBInternal_.CACHE_TTL_SEC);
+        }
+      } catch (e) {
+        // ignore cache errors
+      }
+    }
 
     function ensureManifest_() {
       if (manifestCache) return manifestCache;
+      var cached = readManifestFromL2_();
+      if (cached) {
+        manifestFileId = cached.fileId;
+        manifestCache = cached.manifest;
+        return manifestCache;
+      }
       var existing = Storage.findFileByName(DriveDBInternal_.MANIFEST_FILE, rootFolderId);
       if (existing) {
         manifestFileId = existing.id;
         manifestCache = Storage.readJsonFile(existing.id);
+        writeManifestToL2_(manifestFileId, manifestCache);
         return manifestCache;
       }
       var tablesFolder = Storage.findFolderByName(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
@@ -1676,12 +1815,14 @@ var DriveDB = (function () {
       var created = Storage.createJsonFile(DriveDBInternal_.MANIFEST_FILE, rootFolderId, manifest);
       manifestFileId = created.id;
       manifestCache = manifest;
+      writeManifestToL2_(manifestFileId, manifestCache);
       return manifestCache;
     }
 
     function saveManifest_() {
       manifestCache.updatedAt = DriveDBInternal_.nowIso();
       Storage.writeJsonFile(manifestFileId, manifestCache);
+      writeManifestToL2_(manifestFileId, manifestCache);
     }
 
     var initialManifest = ensureManifest_();
@@ -1734,6 +1875,12 @@ var DriveDB = (function () {
         }
 
         var tableFolder = Storage.createFolder(name, manifest.tablesFolderId);
+        var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
+          pk: {},
+          unique: {},
+          inverted: {},
+          range: {}
+        });
         var meta = {
           table: name,
           schemaVersion: 1,
@@ -1744,20 +1891,12 @@ var DriveDB = (function () {
           nextSeqId: 0,
           shards: {},
           shardVersions: {},
-          indexFiles: {},
+          indexFiles: { bundle: bundleFile.id },
+          indexVersions: { bundle: 1 },
           createdAt: DriveDBInternal_.nowIso(),
           updatedAt: DriveDBInternal_.nowIso()
         };
         var metaFile = Storage.createJsonFile('_meta.json', tableFolder.id, meta);
-        var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
-          pk: {},
-          unique: {},
-          inverted: {},
-          range: {}
-        });
-        meta.indexFiles.bundle = bundleFile.id;
-        meta.indexVersions = { bundle: 1 };
-        Storage.writeJsonFile(metaFile.id, meta);
 
         manifest.tables[name] = {
           folderId: tableFolder.id,
