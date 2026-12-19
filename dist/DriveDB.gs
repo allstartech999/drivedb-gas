@@ -268,6 +268,71 @@ var DriveDB = (function () {
       DriveApp.getFileById(fileId).setContent(text);
     }
 
+    function canParallelWrite_() {
+      return (
+        hasDriveV3_() &&
+        typeof UrlFetchApp !== 'undefined' &&
+        UrlFetchApp &&
+        typeof UrlFetchApp.fetchAll === 'function' &&
+        typeof ScriptApp !== 'undefined' &&
+        ScriptApp &&
+        typeof ScriptApp.getOAuthToken === 'function'
+      );
+    }
+
+    /**
+     * Write multiple existing JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
+     * Falls back cleanly to sequential writeJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+     * @param {Array<{fileId: string, data?: *, serializedText?: string}>} items
+     */
+    function writeJsonFilesBatch(items) {
+      if (!items || items.length === 0) return;
+      if (items.length === 1) {
+        writeJsonFile(items[0].fileId, items[0].data, items[0].serializedText);
+        return;
+      }
+      if (!canParallelWrite_()) {
+        for (var s = 0; s < items.length; s++) {
+          writeJsonFile(items[s].fileId, items[s].data, items[s].serializedText);
+        }
+        return;
+      }
+      var token = ScriptApp.getOAuthToken();
+      var requests = [];
+      var texts = [];
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        var text = typeof it.serializedText === 'string' ? it.serializedText : JSON.stringify(it.data);
+        texts.push(text);
+        requests.push({
+          url:
+            'https://www.googleapis.com/upload/drive/v3/files/' +
+            encodeURIComponent(it.fileId) +
+            '?uploadType=media&fields=id',
+          method: 'patch',
+          contentType: 'application/json; charset=UTF-8',
+          headers: { Authorization: 'Bearer ' + token },
+          payload: text,
+          muteHttpExceptions: true
+        });
+      }
+      var responses;
+      try {
+        responses = UrlFetchApp.fetchAll(requests);
+      } catch (e) {
+        for (var f = 0; f < items.length; f++) {
+          writeJsonFile(items[f].fileId, items[f].data, texts[f]);
+        }
+        return;
+      }
+      for (var r = 0; r < responses.length; r++) {
+        var code = responses[r].getResponseCode();
+        if (code < 200 || code >= 300) {
+          writeJsonFile(items[r].fileId, items[r].data, texts[r]);
+        }
+      }
+    }
+
     function trashFile(fileId) {
       if (hasDriveV3_()) {
         Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
@@ -303,6 +368,7 @@ var DriveDB = (function () {
       createJsonFile: createJsonFile,
       readJsonFile: readJsonFile,
       writeJsonFile: writeJsonFile,
+      writeJsonFilesBatch: writeJsonFilesBatch,
       trashFile: trashFile,
       getFileParentId: getFileParentId,
       getDriverName: getDriverName
@@ -830,12 +896,33 @@ var DriveDB = (function () {
       return meta;
     }
 
-    function saveMeta_(meta) {
+    function prepareMetaWrite_(meta) {
       var info = getTableInfo_();
       meta.updatedAt = DriveDBInternal_.nowIso();
       var text = JSON.stringify(meta);
-      Storage.writeJsonFile(info.metaFileId, meta, text);
-      cache.set(metaCacheKey_(), meta, undefined, text);
+      return {
+        job: { fileId: info.metaFileId, serializedText: text },
+        cacheKey: metaCacheKey_(),
+        value: meta,
+        text: text
+      };
+    }
+
+    function flushWriteBatch_(pending) {
+      var jobs = [];
+      var entries = [];
+      for (var i = 0; i < pending.length; i++) {
+        if (pending[i]) {
+          jobs.push(pending[i].job);
+          entries.push(pending[i]);
+        }
+      }
+      if (jobs.length === 0) return;
+      Storage.writeJsonFilesBatch(jobs);
+      for (var c = 0; c < entries.length; c++) {
+        var e = entries[c];
+        cache.set(e.cacheKey, e.value, undefined, e.text);
+      }
     }
 
     function getIndexVersion_(meta, fileKey) {
@@ -917,7 +1004,11 @@ var DriveDB = (function () {
       return data;
     }
 
-    function saveBundle_(meta, bundle) {
+    function saveMeta_(meta) {
+      flushWriteBatch_([prepareMetaWrite_(meta)]);
+    }
+
+    function prepareBundleWrite_(meta, bundle) {
       var info = getTableInfo_();
       if (!meta.indexVersions) meta.indexVersions = {};
       meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
@@ -925,12 +1016,15 @@ var DriveDB = (function () {
       if (!meta.indexFiles.bundle) {
         var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
         meta.indexFiles.bundle = fNew.id;
-      } else {
-        Storage.writeJsonFile(meta.indexFiles.bundle, bundle, text);
+        cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text);
+        return null;
       }
-      // Write-through cache under the new version key so immediate reads hit L1/L2
-      cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text);
-      return meta.indexFiles.bundle;
+      return {
+        job: { fileId: meta.indexFiles.bundle, serializedText: text },
+        cacheKey: idxCacheKey_(meta, 'bundle'),
+        value: bundle,
+        text: text
+      };
     }
 
     function loadIndex_(meta, fileKey, fileName, defaultVal, forceFresh) {
@@ -966,7 +1060,7 @@ var DriveDB = (function () {
       return rows;
     }
 
-    function saveShard_(meta, shardNo, rows) {
+    function prepareShardWrite_(meta, shardNo, rows) {
       var info = getTableInfo_();
       var shardKey = String(shardNo);
       // Serialize rows once and wrap in an object so GAS Drive v3 alt=media never throws Response Code: 200 on top-level arrays
@@ -976,12 +1070,16 @@ var DriveDB = (function () {
         var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
         meta.shards[shardKey] = created.id;
         meta.shardVersions[shardKey] = 1;
-      } else {
-        Storage.writeJsonFile(meta.shards[shardKey], null, payloadText);
-        meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+        cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText);
+        return null;
       }
-      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey];
-      cache.set(cKey, rows, undefined, rowsText);
+      meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+      return {
+        job: { fileId: meta.shards[shardKey], serializedText: payloadText },
+        cacheKey: 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey],
+        value: rows,
+        text: rowsText
+      };
     }
 
     function getSchema_(info) {
@@ -1124,8 +1222,8 @@ var DriveDB = (function () {
       return loadBundle_(meta, schema, forceFresh);
     }
 
-    function saveAllIndexes_(meta, schema, indexes) {
-      saveBundle_(meta, ensureBundleShape_(indexes, schema));
+    function prepareAllIndexesWrite_(meta, schema, indexes) {
+      return prepareBundleWrite_(meta, ensureBundleShape_(indexes, schema));
     }
 
     function insertManyInternal_(records) {
@@ -1200,12 +1298,14 @@ var DriveDB = (function () {
         meta.activeShard = shardNo;
         meta.version = (meta.version || 0) + 1;
 
+        var pendingWrites = [];
         var dirtyKeys = Object.keys(dirtyShards);
         for (var d = 0; d < dirtyKeys.length; d++) {
-          saveShard_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]);
+          pendingWrites.push(prepareShardWrite_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]));
         }
-        saveAllIndexes_(meta, schema, indexes);
-        saveMeta_(meta);
+        pendingWrites.push(prepareAllIndexesWrite_(meta, schema, indexes));
+        pendingWrites.push(prepareMetaWrite_(meta));
+        flushWriteBatch_(pendingWrites);
         return inserted;
       });
     }
@@ -1492,14 +1592,16 @@ var DriveDB = (function () {
 
         meta.version = (meta.version || 0) + 1;
 
+        var pendingWrites = [];
         var dirtyKeys = Object.keys(dirtyShards);
         for (var d = 0; d < dirtyKeys.length; d++) {
-          saveShard_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]);
+          pendingWrites.push(prepareShardWrite_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]));
         }
         if (indexChanged) {
-          saveBundle_(meta, indexes);
+          pendingWrites.push(prepareBundleWrite_(meta, indexes));
         }
-        saveMeta_(meta);
+        pendingWrites.push(prepareMetaWrite_(meta));
+        flushWriteBatch_(pendingWrites);
         return results;
       });
     }
@@ -1580,12 +1682,14 @@ var DriveDB = (function () {
 
         if (deleted > 0) {
           meta.version = (meta.version || 0) + 1;
+          var pendingWrites = [];
           var dirtyKeys = Object.keys(dirtyShards);
           for (var d = 0; d < dirtyKeys.length; d++) {
-            saveShard_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]);
+            pendingWrites.push(prepareShardWrite_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]));
           }
-          saveAllIndexes_(meta, schema, indexes);
-          saveMeta_(meta);
+          pendingWrites.push(prepareAllIndexesWrite_(meta, schema, indexes));
+          pendingWrites.push(prepareMetaWrite_(meta));
+          flushWriteBatch_(pendingWrites);
         }
         return { deleted: deleted, notFound: notFound };
       });
@@ -1651,8 +1755,10 @@ var DriveDB = (function () {
         meta.tombstones = tombstoneCount;
         meta.version = (meta.version || 0) + 1;
 
-        saveAllIndexes_(meta, schema, { pk: pk, unique: unique, inverted: inverted, range: range });
-        saveMeta_(meta);
+        flushWriteBatch_([
+          prepareAllIndexesWrite_(meta, schema, { pk: pk, unique: unique, inverted: inverted, range: range }),
+          prepareMetaWrite_(meta)
+        ]);
         return { rowCount: activeCount, tombstones: tombstoneCount, shards: shardNos.length };
       });
     }
@@ -1684,13 +1790,14 @@ var DriveDB = (function () {
         var bundle = ensureBundleShape_({}, schema);
         var newShardCount = Math.max(1, Math.ceil(allRows.length / schema.shardSize));
         var shifted = false;
+        var pendingWrites = [];
         for (var n = 1; n <= newShardCount; n++) {
           var chunk = allRows.slice((n - 1) * schema.shardSize, n * schema.shardSize);
           var prevRows = existingShardRows[n];
           // Skip rewriting shards that stayed identical (no prior shift, no tombstones, same length)
           var unchanged = !shifted && !shardDirty[n] && prevRows && prevRows.length === chunk.length;
           if (!unchanged) {
-            saveShard_(meta, n, chunk);
+            pendingWrites.push(prepareShardWrite_(meta, n, chunk));
             shifted = true;
           }
           for (var pos = 0; pos < chunk.length; pos++) {
@@ -1731,8 +1838,9 @@ var DriveDB = (function () {
         meta.tombstones = 0;
         meta.rowCount = allRows.length;
         meta.version = (meta.version || 0) + 1;
-        saveBundle_(meta, bundle);
-        saveMeta_(meta);
+        pendingWrites.push(prepareBundleWrite_(meta, bundle));
+        pendingWrites.push(prepareMetaWrite_(meta));
+        flushWriteBatch_(pendingWrites);
 
         return { rowCount: allRows.length, tombstones: 0, shards: newShardCount };
       });

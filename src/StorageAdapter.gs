@@ -143,6 +143,71 @@ DriveDBInternal_.Storage = (function () {
     DriveApp.getFileById(fileId).setContent(text);
   }
 
+  function canParallelWrite_() {
+    return (
+      hasDriveV3_() &&
+      typeof UrlFetchApp !== 'undefined' &&
+      UrlFetchApp &&
+      typeof UrlFetchApp.fetchAll === 'function' &&
+      typeof ScriptApp !== 'undefined' &&
+      ScriptApp &&
+      typeof ScriptApp.getOAuthToken === 'function'
+    );
+  }
+
+  /**
+   * Write multiple existing JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
+   * Falls back cleanly to sequential writeJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+   * @param {Array<{fileId: string, data?: *, serializedText?: string}>} items
+   */
+  function writeJsonFilesBatch(items) {
+    if (!items || items.length === 0) return;
+    if (items.length === 1) {
+      writeJsonFile(items[0].fileId, items[0].data, items[0].serializedText);
+      return;
+    }
+    if (!canParallelWrite_()) {
+      for (var s = 0; s < items.length; s++) {
+        writeJsonFile(items[s].fileId, items[s].data, items[s].serializedText);
+      }
+      return;
+    }
+    var token = ScriptApp.getOAuthToken();
+    var requests = [];
+    var texts = [];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      var text = typeof it.serializedText === 'string' ? it.serializedText : JSON.stringify(it.data);
+      texts.push(text);
+      requests.push({
+        url:
+          'https://www.googleapis.com/upload/drive/v3/files/' +
+          encodeURIComponent(it.fileId) +
+          '?uploadType=media&fields=id',
+        method: 'patch',
+        contentType: 'application/json; charset=UTF-8',
+        headers: { Authorization: 'Bearer ' + token },
+        payload: text,
+        muteHttpExceptions: true
+      });
+    }
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(requests);
+    } catch (e) {
+      for (var f = 0; f < items.length; f++) {
+        writeJsonFile(items[f].fileId, items[f].data, texts[f]);
+      }
+      return;
+    }
+    for (var r = 0; r < responses.length; r++) {
+      var code = responses[r].getResponseCode();
+      if (code < 200 || code >= 300) {
+        writeJsonFile(items[r].fileId, items[r].data, texts[r]);
+      }
+    }
+  }
+
   function trashFile(fileId) {
     if (hasDriveV3_()) {
       Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
@@ -178,6 +243,7 @@ DriveDBInternal_.Storage = (function () {
     createJsonFile: createJsonFile,
     readJsonFile: readJsonFile,
     writeJsonFile: writeJsonFile,
+    writeJsonFilesBatch: writeJsonFilesBatch,
     trashFile: trashFile,
     getFileParentId: getFileParentId,
     getDriverName: getDriverName

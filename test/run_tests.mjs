@@ -8,8 +8,9 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const bundlePath = path.join(__dirname, '..', 'dist', 'DriveDB.gs');
 const bundleCode = fs.readFileSync(bundlePath, 'utf8');
 
-function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false } = {}) {
+function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enableParallelFetch = false } = {}) {
   let seq = 1;
+  let parallelBatchCalls = 0;
   const folders = new Map();
   const files = new Map();
   const props = new Map();
@@ -190,13 +191,40 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false } = {
     };
   }
 
+  if (enableParallelFetch) {
+    sandbox.ScriptApp = {
+      getOAuthToken: () => 'mock-oauth-token'
+    };
+    sandbox.UrlFetchApp = {
+      fetchAll: (requests) => {
+        parallelBatchCalls++;
+        return requests.map((req) => {
+          const m = req.url.match(/\/files\/([^?]+)/);
+          const id = m ? decodeURIComponent(m[1]) : null;
+          assert.ok(id && files.has(id), `Parallel PATCH file not found: ${req.url}`);
+          assert.equal(req.method, 'patch');
+          assert.equal(req.headers.Authorization, 'Bearer mock-oauth-token');
+          files.get(id).content = String(req.payload);
+          return {
+            getResponseCode: () => 200,
+            getContentText: () => JSON.stringify({ id })
+          };
+        });
+      }
+    };
+  }
+
   vm.createContext(sandbox);
   vm.runInContext(bundleCode, sandbox);
-  return { DriveDB: sandbox.DriveDB, files, folders, cacheMap };
+  return { DriveDB: sandbox.DriveDB, files, folders, cacheMap, getParallelBatchCalls: () => parallelBatchCalls };
 }
 
-function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false) {
-  const { DriveDB, cacheMap } = createMockEnv({ enableDriveV3, simulateV3ArrayBug });
+function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enableParallelFetch = false) {
+  const { DriveDB, cacheMap, getParallelBatchCalls } = createMockEnv({
+    enableDriveV3,
+    simulateV3ArrayBug,
+    enableParallelFetch
+  });
   assert.equal(DriveDB.version(), '1.0.0');
 
   // 1. Zero-config connect()
@@ -351,9 +379,17 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false) {
   assert.equal(students.findById('3'), null);
   assert.equal(students.healthCheck().ok, true);
 
-  console.log(`PASS [${driverLabel}] - all 12 test groups passed! (cache keys: ${cacheMap.size})`);
+  if (enableParallelFetch) {
+    assert.ok(getParallelBatchCalls() >= 5, `Expected parallel fetchAll calls >= 5, got ${getParallelBatchCalls()}`);
+  }
+  console.log(
+    `PASS [${driverLabel}] - all 12 test groups passed! (cache keys: ${cacheMap.size}` +
+      (enableParallelFetch ? `, parallel batches: ${getParallelBatchCalls()}` : '') +
+      ')'
+  );
 }
 
 runSuite('DriveApp fallback', false);
 runSuite('Drive API v3', true);
 runSuite('Drive API v3 (GAS array Response Code 200 fallback)', true, true);
+runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
