@@ -101,11 +101,11 @@ DriveDB/
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
 > **Library Script ID:** `1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV`  
-> **Version ล่าสุด:** `4` · **Identifier:** `DriveDB`
+> **Version ล่าสุด:** `5` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `4`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `5`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
