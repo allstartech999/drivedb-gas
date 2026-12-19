@@ -109,7 +109,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     return val === null ? null : DriveDBInternal_.clone(val);
   }
 
-  function set(key, value, ttlSec, preSerializedText) {
+  function set(key, value, ttlSec, preSerializedText, skipL1Clone) {
     if (!isEnabled) return;
     var fullKey = makeKey_(key);
     var text = null;
@@ -117,8 +117,8 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     if (cache) {
       try {
         text = typeof preSerializedText === 'string' ? preSerializedText : JSON.stringify(value);
-        // Reuse the single stringify for L1 isolation when L2 is active
-        ram[fullKey] = JSON.parse(text);
+        // Skip redundant JSON.parse() for internal immutable/freshly-committed objects
+        ram[fullKey] = skipL1Clone ? value : JSON.parse(text);
         var chunks = splitIntoChunks_(text);
         var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
         if (chunks.length === 1) {
@@ -137,9 +137,13 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         }
       } catch (e) {
         if (!Object.prototype.hasOwnProperty.call(ram, fullKey)) {
-          ram[fullKey] = DriveDBInternal_.clone(value);
+          ram[fullKey] = skipL1Clone ? value : DriveDBInternal_.clone(value);
         }
       }
+      return;
+    }
+    if (skipL1Clone) {
+      ram[fullKey] = value;
       return;
     }
     ram[fullKey] =

@@ -227,7 +227,7 @@ DriveDBInternal_.Storage = (function () {
     DriveApp.getFileById(fileId).setContent(text);
   }
 
-  function canParallelWrite_() {
+  function canParallelHttp_() {
     return (
       hasDriveV3_() &&
       typeof UrlFetchApp !== 'undefined' &&
@@ -237,6 +237,72 @@ DriveDBInternal_.Storage = (function () {
       ScriptApp &&
       typeof ScriptApp.getOAuthToken === 'function'
     );
+  }
+
+  /**
+   * Read multiple JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
+   * Falls back cleanly to sequential readJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+   * @param {string[]} fileIds
+   * @returns {Object.<string, *>} map of fileId -> parsed JSON value
+   */
+  function readJsonFilesBatch(fileIds) {
+    var result = {};
+    if (!fileIds || fileIds.length === 0) return result;
+    var uniqueIds = [];
+    var seen = {};
+    for (var u = 0; u < fileIds.length; u++) {
+      var fid = fileIds[u];
+      if (!fid || seen[fid]) continue;
+      seen[fid] = true;
+      uniqueIds.push(fid);
+    }
+    if (uniqueIds.length === 0) return result;
+    if (uniqueIds.length === 1) {
+      result[uniqueIds[0]] = readJsonFile(uniqueIds[0]);
+      return result;
+    }
+    if (!canParallelHttp_()) {
+      for (var s = 0; s < uniqueIds.length; s++) {
+        result[uniqueIds[s]] = readJsonFile(uniqueIds[s]);
+      }
+      return result;
+    }
+    var token = ScriptApp.getOAuthToken();
+    var requests = [];
+    for (var i = 0; i < uniqueIds.length; i++) {
+      requests.push({
+        url:
+          'https://www.googleapis.com/drive/v3/files/' +
+          encodeURIComponent(uniqueIds[i]) +
+          '?alt=media',
+        method: 'get',
+        headers: { Authorization: 'Bearer ' + token },
+        muteHttpExceptions: true
+      });
+    }
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(requests);
+    } catch (e) {
+      for (var f = 0; f < uniqueIds.length; f++) {
+        result[uniqueIds[f]] = readJsonFile(uniqueIds[f]);
+      }
+      return result;
+    }
+    for (var r = 0; r < responses.length; r++) {
+      var id = uniqueIds[r];
+      var code = responses[r].getResponseCode();
+      if (code >= 200 && code < 300) {
+        try {
+          result[id] = JSON.parse(responses[r].getContentText());
+          continue;
+        } catch (parseErr) {
+          // fall through to readJsonFile fallback
+        }
+      }
+      result[id] = readJsonFile(id);
+    }
+    return result;
   }
 
   /**
@@ -250,7 +316,7 @@ DriveDBInternal_.Storage = (function () {
       writeJsonFile(items[0].fileId, items[0].data, items[0].serializedText);
       return;
     }
-    if (!canParallelWrite_()) {
+    if (!canParallelHttp_()) {
       for (var s = 0; s < items.length; s++) {
         writeJsonFile(items[s].fileId, items[s].data, items[s].serializedText);
       }
@@ -365,6 +431,7 @@ DriveDBInternal_.Storage = (function () {
     findFileByName: findFileByName,
     createJsonFile: createJsonFile,
     readJsonFile: readJsonFile,
+    readJsonFilesBatch: readJsonFilesBatch,
     writeJsonFile: writeJsonFile,
     writeJsonFilesBatch: writeJsonFilesBatch,
     trashFile: trashFile,

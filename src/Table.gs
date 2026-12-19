@@ -53,7 +53,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       if (cached) return cached;
     }
     var meta = Storage.readJsonFile(info.metaFileId);
-    cache.set(metaCacheKey_(), meta);
+    cache.set(metaCacheKey_(), meta, undefined, undefined, !!readOnly);
     return meta;
   }
 
@@ -82,7 +82,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     Storage.writeJsonFilesBatch(jobs);
     for (var c = 0; c < entries.length; c++) {
       var e = entries[c];
-      cache.set(e.cacheKey, e.value, undefined, e.text);
+      cache.set(e.cacheKey, e.value, undefined, e.text, true);
     }
   }
 
@@ -161,7 +161,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       if (cached !== null) return readOnly ? cached : ensureBundleShape_(cached, schema);
     }
     var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
-    cache.set(idxCacheKey_(meta, 'bundle'), data);
+    cache.set(idxCacheKey_(meta, 'bundle'), data, undefined, undefined, !!readOnly);
     return data;
   }
 
@@ -177,7 +177,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     if (!meta.indexFiles.bundle) {
       var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
       meta.indexFiles.bundle = fNew.id;
-      cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text);
+      cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text, true);
       return null;
     }
     return {
@@ -217,8 +217,39 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       if (cached !== null) return unwrapShard_(cached);
     }
     var rows = unwrapShard_(Storage.readJsonFile(fileId));
-    cache.set(cKey, rows);
+    cache.set(cKey, rows, undefined, undefined, !!readOnly);
     return rows;
+  }
+
+  function prefetchShards_(meta, shardNos, forceFresh, readOnly) {
+    var missing = [];
+    var missingIds = [];
+    var seen = {};
+    for (var i = 0; i < shardNos.length; i++) {
+      var shardNo = Number(shardNos[i]);
+      var shardKey = String(shardNo);
+      if (seen[shardKey]) continue;
+      seen[shardKey] = true;
+      var fileId = meta.shards[shardKey];
+      if (!fileId) continue;
+      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+      if (!forceFresh && cache.getRef(cKey) !== null) continue;
+      missing.push({ fileId: fileId, cKey: cKey });
+      missingIds.push(fileId);
+    }
+    if (missing.length <= 1) return false;
+    var fetched = Storage.readJsonFilesBatch(missingIds);
+    var allLoaded = true;
+    for (var m = 0; m < missing.length; m++) {
+      var item = missing[m];
+      if (Object.prototype.hasOwnProperty.call(fetched, item.fileId)) {
+        var rows = unwrapShard_(fetched[item.fileId]);
+        cache.set(item.cKey, rows, undefined, undefined, !!readOnly);
+      } else {
+        allLoaded = false;
+      }
+    }
+    return allLoaded;
   }
 
   function prepareShardWrite_(meta, shardNo, rows) {
@@ -231,7 +262,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
       meta.shards[shardKey] = created.id;
       meta.shardVersions[shardKey] = 1;
-      cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText);
+      cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText, true);
       return null;
     }
     meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
@@ -321,6 +352,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     shardNos.sort(function (a, b) {
       return Number(a) - Number(b);
     });
+    prefetchShards_(meta, shardNos, forceFresh, readOnly);
     for (var s = 0; s < shardNos.length; s++) {
       var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh, readOnly);
       for (var r = 0; r < shardRows.length; r++) {
@@ -342,6 +374,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     }
     var result = [];
     var shardKeys = Object.keys(byShard);
+    prefetchShards_(meta, shardKeys, false, readOnly);
     for (var s = 0; s < shardKeys.length; s++) {
       var shardNo = Number(shardKeys[s]);
       var shardRows = loadShard_(meta, shardNo, false, readOnly);
@@ -879,10 +912,11 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       var shardNos = Object.keys(meta.shards).sort(function (a, b) {
         return Number(a) - Number(b);
       });
+      var prefetched = prefetchShards_(meta, shardNos, true, true);
 
       for (var s = 0; s < shardNos.length; s++) {
         var shardNo = Number(shardNos[s]);
-        var rows = loadShard_(meta, shardNo, true);
+        var rows = loadShard_(meta, shardNo, !prefetched, true);
         for (var pos = 0; pos < rows.length; pos++) {
           var row = rows[pos];
           if (row._d) {
@@ -936,6 +970,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       });
       var existingShardRows = {};
       var shardDirty = {};
+      prefetchShards_(meta, shardNos, false, true);
       for (var s = 0; s < shardNos.length; s++) {
         var sNo = Number(shardNos[s]);
         var rows = loadShard_(meta, sNo, false, true);

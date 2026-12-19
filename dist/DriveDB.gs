@@ -353,7 +353,7 @@ var DriveDB = (function () {
       DriveApp.getFileById(fileId).setContent(text);
     }
 
-    function canParallelWrite_() {
+    function canParallelHttp_() {
       return (
         hasDriveV3_() &&
         typeof UrlFetchApp !== 'undefined' &&
@@ -363,6 +363,72 @@ var DriveDB = (function () {
         ScriptApp &&
         typeof ScriptApp.getOAuthToken === 'function'
       );
+    }
+
+    /**
+     * Read multiple JSON files concurrently using Drive REST API v3 + UrlFetchApp.fetchAll().
+     * Falls back cleanly to sequential readJsonFile() if UrlFetchApp/OAuth token is unavailable or a request fails.
+     * @param {string[]} fileIds
+     * @returns {Object.<string, *>} map of fileId -> parsed JSON value
+     */
+    function readJsonFilesBatch(fileIds) {
+      var result = {};
+      if (!fileIds || fileIds.length === 0) return result;
+      var uniqueIds = [];
+      var seen = {};
+      for (var u = 0; u < fileIds.length; u++) {
+        var fid = fileIds[u];
+        if (!fid || seen[fid]) continue;
+        seen[fid] = true;
+        uniqueIds.push(fid);
+      }
+      if (uniqueIds.length === 0) return result;
+      if (uniqueIds.length === 1) {
+        result[uniqueIds[0]] = readJsonFile(uniqueIds[0]);
+        return result;
+      }
+      if (!canParallelHttp_()) {
+        for (var s = 0; s < uniqueIds.length; s++) {
+          result[uniqueIds[s]] = readJsonFile(uniqueIds[s]);
+        }
+        return result;
+      }
+      var token = ScriptApp.getOAuthToken();
+      var requests = [];
+      for (var i = 0; i < uniqueIds.length; i++) {
+        requests.push({
+          url:
+            'https://www.googleapis.com/drive/v3/files/' +
+            encodeURIComponent(uniqueIds[i]) +
+            '?alt=media',
+          method: 'get',
+          headers: { Authorization: 'Bearer ' + token },
+          muteHttpExceptions: true
+        });
+      }
+      var responses;
+      try {
+        responses = UrlFetchApp.fetchAll(requests);
+      } catch (e) {
+        for (var f = 0; f < uniqueIds.length; f++) {
+          result[uniqueIds[f]] = readJsonFile(uniqueIds[f]);
+        }
+        return result;
+      }
+      for (var r = 0; r < responses.length; r++) {
+        var id = uniqueIds[r];
+        var code = responses[r].getResponseCode();
+        if (code >= 200 && code < 300) {
+          try {
+            result[id] = JSON.parse(responses[r].getContentText());
+            continue;
+          } catch (parseErr) {
+            // fall through to readJsonFile fallback
+          }
+        }
+        result[id] = readJsonFile(id);
+      }
+      return result;
     }
 
     /**
@@ -376,7 +442,7 @@ var DriveDB = (function () {
         writeJsonFile(items[0].fileId, items[0].data, items[0].serializedText);
         return;
       }
-      if (!canParallelWrite_()) {
+      if (!canParallelHttp_()) {
         for (var s = 0; s < items.length; s++) {
           writeJsonFile(items[s].fileId, items[s].data, items[s].serializedText);
         }
@@ -491,6 +557,7 @@ var DriveDB = (function () {
       findFileByName: findFileByName,
       createJsonFile: createJsonFile,
       readJsonFile: readJsonFile,
+      readJsonFilesBatch: readJsonFilesBatch,
       writeJsonFile: writeJsonFile,
       writeJsonFilesBatch: writeJsonFilesBatch,
       trashFile: trashFile,
@@ -612,7 +679,7 @@ var DriveDB = (function () {
       return val === null ? null : DriveDBInternal_.clone(val);
     }
 
-    function set(key, value, ttlSec, preSerializedText) {
+    function set(key, value, ttlSec, preSerializedText, skipL1Clone) {
       if (!isEnabled) return;
       var fullKey = makeKey_(key);
       var text = null;
@@ -620,8 +687,8 @@ var DriveDB = (function () {
       if (cache) {
         try {
           text = typeof preSerializedText === 'string' ? preSerializedText : JSON.stringify(value);
-          // Reuse the single stringify for L1 isolation when L2 is active
-          ram[fullKey] = JSON.parse(text);
+          // Skip redundant JSON.parse() for internal immutable/freshly-committed objects
+          ram[fullKey] = skipL1Clone ? value : JSON.parse(text);
           var chunks = splitIntoChunks_(text);
           var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
           if (chunks.length === 1) {
@@ -640,9 +707,13 @@ var DriveDB = (function () {
           }
         } catch (e) {
           if (!Object.prototype.hasOwnProperty.call(ram, fullKey)) {
-            ram[fullKey] = DriveDBInternal_.clone(value);
+            ram[fullKey] = skipL1Clone ? value : DriveDBInternal_.clone(value);
           }
         }
+        return;
+      }
+      if (skipL1Clone) {
+        ram[fullKey] = value;
         return;
       }
       ram[fullKey] =
@@ -1017,7 +1088,7 @@ var DriveDB = (function () {
         if (cached) return cached;
       }
       var meta = Storage.readJsonFile(info.metaFileId);
-      cache.set(metaCacheKey_(), meta);
+      cache.set(metaCacheKey_(), meta, undefined, undefined, !!readOnly);
       return meta;
     }
 
@@ -1046,7 +1117,7 @@ var DriveDB = (function () {
       Storage.writeJsonFilesBatch(jobs);
       for (var c = 0; c < entries.length; c++) {
         var e = entries[c];
-        cache.set(e.cacheKey, e.value, undefined, e.text);
+        cache.set(e.cacheKey, e.value, undefined, e.text, true);
       }
     }
 
@@ -1125,7 +1196,7 @@ var DriveDB = (function () {
         if (cached !== null) return readOnly ? cached : ensureBundleShape_(cached, schema);
       }
       var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
-      cache.set(idxCacheKey_(meta, 'bundle'), data);
+      cache.set(idxCacheKey_(meta, 'bundle'), data, undefined, undefined, !!readOnly);
       return data;
     }
 
@@ -1141,7 +1212,7 @@ var DriveDB = (function () {
       if (!meta.indexFiles.bundle) {
         var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
         meta.indexFiles.bundle = fNew.id;
-        cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text);
+        cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text, true);
         return null;
       }
       return {
@@ -1181,8 +1252,39 @@ var DriveDB = (function () {
         if (cached !== null) return unwrapShard_(cached);
       }
       var rows = unwrapShard_(Storage.readJsonFile(fileId));
-      cache.set(cKey, rows);
+      cache.set(cKey, rows, undefined, undefined, !!readOnly);
       return rows;
+    }
+
+    function prefetchShards_(meta, shardNos, forceFresh, readOnly) {
+      var missing = [];
+      var missingIds = [];
+      var seen = {};
+      for (var i = 0; i < shardNos.length; i++) {
+        var shardNo = Number(shardNos[i]);
+        var shardKey = String(shardNo);
+        if (seen[shardKey]) continue;
+        seen[shardKey] = true;
+        var fileId = meta.shards[shardKey];
+        if (!fileId) continue;
+        var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+        if (!forceFresh && cache.getRef(cKey) !== null) continue;
+        missing.push({ fileId: fileId, cKey: cKey });
+        missingIds.push(fileId);
+      }
+      if (missing.length <= 1) return false;
+      var fetched = Storage.readJsonFilesBatch(missingIds);
+      var allLoaded = true;
+      for (var m = 0; m < missing.length; m++) {
+        var item = missing[m];
+        if (Object.prototype.hasOwnProperty.call(fetched, item.fileId)) {
+          var rows = unwrapShard_(fetched[item.fileId]);
+          cache.set(item.cKey, rows, undefined, undefined, !!readOnly);
+        } else {
+          allLoaded = false;
+        }
+      }
+      return allLoaded;
     }
 
     function prepareShardWrite_(meta, shardNo, rows) {
@@ -1195,7 +1297,7 @@ var DriveDB = (function () {
         var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
         meta.shards[shardKey] = created.id;
         meta.shardVersions[shardKey] = 1;
-        cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText);
+        cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText, true);
         return null;
       }
       meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
@@ -1285,6 +1387,7 @@ var DriveDB = (function () {
       shardNos.sort(function (a, b) {
         return Number(a) - Number(b);
       });
+      prefetchShards_(meta, shardNos, forceFresh, readOnly);
       for (var s = 0; s < shardNos.length; s++) {
         var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh, readOnly);
         for (var r = 0; r < shardRows.length; r++) {
@@ -1306,6 +1409,7 @@ var DriveDB = (function () {
       }
       var result = [];
       var shardKeys = Object.keys(byShard);
+      prefetchShards_(meta, shardKeys, false, readOnly);
       for (var s = 0; s < shardKeys.length; s++) {
         var shardNo = Number(shardKeys[s]);
         var shardRows = loadShard_(meta, shardNo, false, readOnly);
@@ -1843,10 +1947,11 @@ var DriveDB = (function () {
         var shardNos = Object.keys(meta.shards).sort(function (a, b) {
           return Number(a) - Number(b);
         });
+        var prefetched = prefetchShards_(meta, shardNos, true, true);
 
         for (var s = 0; s < shardNos.length; s++) {
           var shardNo = Number(shardNos[s]);
-          var rows = loadShard_(meta, shardNo, true);
+          var rows = loadShard_(meta, shardNo, !prefetched, true);
           for (var pos = 0; pos < rows.length; pos++) {
             var row = rows[pos];
             if (row._d) {
@@ -1900,6 +2005,7 @@ var DriveDB = (function () {
         });
         var existingShardRows = {};
         var shardDirty = {};
+        prefetchShards_(meta, shardNos, false, true);
         for (var s = 0; s < shardNos.length; s++) {
           var sNo = Number(shardNos[s]);
           var rows = loadShard_(meta, sNo, false, true);
