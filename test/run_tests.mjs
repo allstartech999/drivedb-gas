@@ -693,3 +693,144 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
   setActiveSpreadsheet(null);
   console.log('PASS [Library caller without Drive API service -> DriveApp fallback] - passed!');
 }
+
+// 17. DocumentProperties isolation + stale/inaccessible saved folderId recovery + descriptive Access denied error
+{
+  const files = new Map();
+  const folders = new Map();
+  const scriptProps = new Map();
+  const docPropsBySheet = new Map();
+  let currentSheetId = 'SHEET_A';
+  let currentSheetName = 'Sheet A';
+  let currentParentId = 'PARENT_A';
+  let denyFileId = 'FORBIDDEN_FILE_123';
+
+  folders.set('ROOT', { id: 'ROOT', name: 'My Drive', parentId: null, trashed: false });
+  folders.set('PARENT_A', { id: 'PARENT_A', name: 'Folder A', parentId: 'ROOT', trashed: false });
+  folders.set('PARENT_B', { id: 'PARENT_B', name: 'Folder B', parentId: 'ROOT', trashed: false });
+  files.set('SHEET_A', { id: 'SHEET_A', name: 'Sheet A', parentId: 'PARENT_A', content: '', trashed: false });
+  files.set('SHEET_B', { id: 'SHEET_B', name: 'Sheet B', parentId: 'PARENT_B', content: '', trashed: false });
+
+  function getDocMap() {
+    if (!docPropsBySheet.has(currentSheetId)) docPropsBySheet.set(currentSheetId, new Map());
+    return docPropsBySheet.get(currentSheetId);
+  }
+  function makeF(id) {
+    return {
+      getId: () => id,
+      getName: () => folders.get(id).name,
+      createFolder: (name) => {
+        const nid = 'd_fld_' + Math.random().toString(16).slice(2, 9);
+        folders.set(nid, { id: nid, name, parentId: id, trashed: false });
+        return makeF(nid);
+      },
+      getFoldersByName: (name) => {
+        const list = [...folders.values()].filter((f) => f.parentId === id && f.name === name && !f.trashed);
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => makeF(list[i++].id) };
+      },
+      createFile: (name, content) => {
+        const nid = 'd_fil_' + Math.random().toString(16).slice(2, 9);
+        files.set(nid, { id: nid, name, parentId: id, content: String(content), trashed: false });
+        return makeFile(nid);
+      },
+      getFilesByName: (name) => {
+        const list = [...files.values()].filter((f) => f.parentId === id && f.name === name && !f.trashed);
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => makeFile(list[i++].id) };
+      }
+    };
+  }
+  function makeFile(id) {
+    if (id === denyFileId) {
+      throw new Error('Exception: Access denied: DriveApp.');
+    }
+    return {
+      getId: () => id,
+      getName: () => files.get(id).name,
+      getParents: () => {
+        const pid = files.get(id).parentId;
+        let done = !pid;
+        return { hasNext: () => !done, next: () => ((done = true), makeF(pid)) };
+      },
+      getBlob: () => ({ getDataAsString: () => files.get(id).content }),
+      setContent: (txt) => {
+        files.get(id).content = String(txt);
+      },
+      setTrashed: (flag) => {
+        files.get(id).trashed = Boolean(flag);
+      }
+    };
+  }
+
+  const env = {
+    console,
+    Date,
+    JSON,
+    Math,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Error,
+    RegExp,
+    parseInt,
+    MimeType: { PLAIN_TEXT: 'text/plain' },
+    Utilities: {
+      newBlob: (str) => ({ getDataAsString: () => String(str), getBytes: () => Buffer.from(String(str), 'utf8') }),
+      getUuid: () => 'uuid-doc-' + Math.random().toString(16).slice(2, 10)
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => (scriptProps.has(k) ? scriptProps.get(k) : null),
+        setProperty: (k, v) => scriptProps.set(k, String(v))
+      }),
+      getDocumentProperties: () => ({
+        getProperty: (k) => {
+          const m = getDocMap();
+          return m.has(k) ? m.get(k) : null;
+        },
+        setProperty: (k, v) => getDocMap().set(k, String(v))
+      })
+    },
+    DriveApp: {
+      getRootFolder: () => makeF('ROOT'),
+      getFolderById: (id) => {
+        if (id === 'STALE_DENIED_FOLDER') throw new Error('Exception: Access denied: DriveApp.');
+        return makeF(id);
+      },
+      getFileById: (id) => makeFile(id)
+    },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ({ getId: () => currentSheetId, getName: () => currentSheetName })
+    }
+  };
+  vm.createContext(env);
+  vm.runInContext(bundleCode, env);
+
+  // Sheet A writes to DocumentProperties (not ScriptProperties)
+  const dbA = env.DriveDB.connect();
+  assert.equal(folders.get(dbA.folderId).parentId, 'PARENT_A');
+  assert.equal(scriptProps.size, 0);
+  assert.equal(docPropsBySheet.get('SHEET_A').size, 1);
+
+  // Sheet B has a separate DocumentProperties store and does not collide with Sheet A
+  currentSheetId = 'SHEET_B';
+  currentSheetName = 'Sheet B';
+  currentParentId = 'PARENT_B';
+  const dbB = env.DriveDB.connect();
+  assert.equal(folders.get(dbB.folderId).parentId, 'PARENT_B');
+  assert.notEqual(dbA.folderId, dbB.folderId);
+
+  // Explicit read of an inaccessible file includes the fileId and helpful message
+  const tblB = dbB.defineTable('students', { autoId: 'seq' });
+  const bundleEntry = [...files.values()].find((f) => f.name === '_idx_bundle.json' && folders.get(folders.get(f.parentId).parentId).parentId === dbB.folderId);
+  assert.ok(bundleEntry);
+  denyFileId = bundleEntry.id;
+  assert.throws(
+    () => tblB.insert({ name: 'should fail with clear error' }),
+    (err) => err.code === env.DriveDB.ERROR_CODES.STORAGE_ERROR && err.message.includes(bundleEntry.id)
+  );
+  console.log('PASS [DocumentProperties isolation + descriptive Access denied error] - passed!');
+}

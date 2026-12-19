@@ -13,7 +13,22 @@ DriveDBInternal_.SheetBridge = (function () {
   var EXPORT_STATE_PREFIX = DriveDBInternal_.SHEET_EXPORT_PROP_PREFIX || 'ddb:sheet_export:';
 
   function getProps_() {
-    if (typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties) {
+    if (typeof PropertiesService === 'undefined') return null;
+    if (
+      typeof SpreadsheetApp !== 'undefined' &&
+      SpreadsheetApp.getActiveSpreadsheet &&
+      PropertiesService.getDocumentProperties
+    ) {
+      try {
+        if (SpreadsheetApp.getActiveSpreadsheet()) {
+          var docProps = PropertiesService.getDocumentProperties();
+          if (docProps) return docProps;
+        }
+      } catch (e) {
+        // fall through to ScriptProperties
+      }
+    }
+    if (PropertiesService.getScriptProperties) {
       return PropertiesService.getScriptProperties();
     }
     return null;

@@ -176,10 +176,36 @@ DriveDBInternal_.Storage = (function () {
           }
         }
       }
-      return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+      try {
+        return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+      } catch (driveAppErr) {
+        var daMsg = driveAppErr && driveAppErr.message ? String(driveAppErr.message) : String(driveAppErr);
+        if (daMsg.indexOf('Access denied') !== -1) {
+          throw DriveDBInternal_.makeError(
+            DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+            'Access denied reading Drive file "' +
+              fileId +
+              '". Ensure this Google account has access to the DB folder (if signed in to multiple Google accounts, try an incognito window) or clear stale ScriptProperties.'
+          );
+        }
+        throw driveAppErr;
+      }
     }
-    var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
-    return JSON.parse(text);
+    try {
+      var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
+      return JSON.parse(text);
+    } catch (driveAppErr2) {
+      var daMsg2 = driveAppErr2 && driveAppErr2.message ? String(driveAppErr2.message) : String(driveAppErr2);
+      if (daMsg2.indexOf('Access denied') !== -1) {
+        throw DriveDBInternal_.makeError(
+          DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+          'Access denied reading Drive file "' +
+            fileId +
+            '". Ensure this Google account has access to the DB folder (if signed in to multiple Google accounts, try an incognito window) or clear stale ScriptProperties.'
+        );
+      }
+      throw driveAppErr2;
+    }
   }
 
   function writeJsonFile(fileId, data, serializedText) {

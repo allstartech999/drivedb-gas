@@ -302,10 +302,36 @@ var DriveDB = (function () {
             }
           }
         }
-        return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+        try {
+          return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+        } catch (driveAppErr) {
+          var daMsg = driveAppErr && driveAppErr.message ? String(driveAppErr.message) : String(driveAppErr);
+          if (daMsg.indexOf('Access denied') !== -1) {
+            throw DriveDBInternal_.makeError(
+              DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+              'Access denied reading Drive file "' +
+                fileId +
+                '". Ensure this Google account has access to the DB folder (if signed in to multiple Google accounts, try an incognito window) or clear stale ScriptProperties.'
+            );
+          }
+          throw driveAppErr;
+        }
       }
-      var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
-      return JSON.parse(text);
+      try {
+        var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
+        return JSON.parse(text);
+      } catch (driveAppErr2) {
+        var daMsg2 = driveAppErr2 && driveAppErr2.message ? String(driveAppErr2.message) : String(driveAppErr2);
+        if (daMsg2.indexOf('Access denied') !== -1) {
+          throw DriveDBInternal_.makeError(
+            DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+            'Access denied reading Drive file "' +
+              fileId +
+              '". Ensure this Google account has access to the DB folder (if signed in to multiple Google accounts, try an incognito window) or clear stale ScriptProperties.'
+          );
+        }
+        throw driveAppErr2;
+      }
     }
 
     function writeJsonFile(fileId, data, serializedText) {
@@ -2300,7 +2326,22 @@ var DriveDB = (function () {
     var EXPORT_STATE_PREFIX = DriveDBInternal_.SHEET_EXPORT_PROP_PREFIX || 'ddb:sheet_export:';
 
     function getProps_() {
-      if (typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties) {
+      if (typeof PropertiesService === 'undefined') return null;
+      if (
+        typeof SpreadsheetApp !== 'undefined' &&
+        SpreadsheetApp.getActiveSpreadsheet &&
+        PropertiesService.getDocumentProperties
+      ) {
+        try {
+          if (SpreadsheetApp.getActiveSpreadsheet()) {
+            var docProps = PropertiesService.getDocumentProperties();
+            if (docProps) return docProps;
+          }
+        } catch (e) {
+          // fall through to ScriptProperties
+        }
+      }
+      if (PropertiesService.getScriptProperties) {
         return PropertiesService.getScriptProperties();
       }
       return null;
@@ -2827,32 +2868,62 @@ var DriveDB = (function () {
   }
 
   /**
-   * Find or create a DriveDB folder by name (optionally inside a parent folder)
-   * and remember its folder ID in Script Properties.
-   * @param {string} name Database folder name
-   * @param {string=} parentFolderId Optional parent Google Drive folder ID or URL
-   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
-   * @returns {Object} DriveDB instance
+   * Return DocumentProperties for Sheet-bound scripts (never collides across projects using a shared Library),
+   * falling back to ScriptProperties for standalone scripts.
+   * @param {boolean} preferDocument
+   * @returns {GoogleAppsScript.Properties.Properties|null}
    */
-  function connectByName(name, parentFolderId, options) {
+  DriveDBInternal_.getPropsStore_ = function (preferDocument) {
+    if (typeof PropertiesService === 'undefined') return null;
+    if (preferDocument && PropertiesService.getDocumentProperties) {
+      try {
+        var docProps = PropertiesService.getDocumentProperties();
+        if (docProps) return docProps;
+      } catch (e) {
+        // fall through to ScriptProperties
+      }
+    }
+    if (PropertiesService.getScriptProperties) {
+      return PropertiesService.getScriptProperties();
+    }
+    return null;
+  };
+
+  DriveDBInternal_.isAccessOrNotFoundError_ = function (err) {
+    if (!err) return false;
+    var msg = err.message ? String(err.message) : String(err);
+    return (
+      msg.indexOf('Access denied') !== -1 ||
+      msg.indexOf('No item with the given ID') !== -1 ||
+      msg.indexOf('File not found') !== -1 ||
+      msg.indexOf('notFound') !== -1
+    );
+  };
+
+  DriveDBInternal_.connectByName_ = function (name, parentFolderId, options, customPropKey, useDocProps) {
     var dbName = String(name || DriveDBInternal_.DEFAULT_DB_NAME).trim();
     var parentId = parentFolderId
       ? DriveDBInternal_.extractFolderId_(String(parentFolderId).trim()) || String(parentFolderId).trim()
       : null;
     var propKey =
-      dbName === DriveDBInternal_.DEFAULT_DB_NAME && !parentId
+      customPropKey ||
+      (dbName === DriveDBInternal_.DEFAULT_DB_NAME && !parentId
         ? DriveDBInternal_.DEFAULT_PROP_KEY
-        : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + (parentId || 'root') + ':' + dbName;
+        : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + (parentId || 'root') + ':' + dbName);
 
-    var props =
-      typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties
-        ? PropertiesService.getScriptProperties()
-        : null;
+    var props = DriveDBInternal_.getPropsStore_(Boolean(useDocProps));
 
     if (props) {
       var savedId = props.getProperty(propKey);
       if (savedId) {
-        return openById(savedId, options);
+        try {
+          return openById(savedId, options);
+        } catch (err) {
+          if (!DriveDBInternal_.isAccessOrNotFoundError_(err)) {
+            throw err;
+          }
+          // Saved ID is stale, deleted, or inaccessible to this account/project — recreate/rebind below.
+        }
       }
     }
 
@@ -2865,6 +2936,18 @@ var DriveDB = (function () {
       props.setProperty(propKey, db.folderId);
     }
     return db;
+  };
+
+  /**
+   * Find or create a DriveDB folder by name (optionally inside a parent folder)
+   * and remember its folder ID in Script Properties.
+   * @param {string} name Database folder name
+   * @param {string=} parentFolderId Optional parent Google Drive folder ID or URL
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @returns {Object} DriveDB instance
+   */
+  function connectByName(name, parentFolderId, options) {
+    return DriveDBInternal_.connectByName_(name, parentFolderId, options, null, false);
   }
 
   /**
@@ -2884,6 +2967,8 @@ var DriveDB = (function () {
 
   /**
    * Connect to a DriveDB folder placed right next to the currently bound Google Sheet.
+   * Stores the folder ID in DocumentProperties keyed by spreadsheet ID to avoid collisions
+   * when multiple Sheets share the same DriveDB GAS Library.
    * @param {string=} name Optional DB folder name (defaults to "<Sheet Name> - DB")
    * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
    * @returns {Object} DriveDB instance
@@ -2902,9 +2987,11 @@ var DriveDB = (function () {
         'No active spreadsheet found. connectBesideSheet() must be run from a Sheet-bound script.'
       );
     }
-    var parentId = DriveDBInternal_.Storage.getFileParentId(ss.getId());
+    var ssId = ss.getId();
+    var parentId = DriveDBInternal_.Storage.getFileParentId(ssId);
     var dbName = name ? String(name).trim() : ss.getName() + ' - DB';
-    return connectByName(dbName, parentId, options);
+    var propKey = DriveDBInternal_.DEFAULT_PROP_KEY + ':sheet:' + ssId + ':' + dbName;
+    return DriveDBInternal_.connectByName_(dbName, parentId, options, propKey, true);
   }
 
   /**
