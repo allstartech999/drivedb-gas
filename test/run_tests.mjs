@@ -379,11 +379,43 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enable
   assert.equal(students.findById('3'), null);
   assert.equal(students.healthCheck().ok, true);
 
+  // 13. Transaction / Batch Buffer API (insert + update + delete + rollback in one commit)
+  const tx = students.buffer();
+  tx.insert({ id: 'T1', code: 'TX001', name: 'ทดสอบหนึ่ง', grade: 'M1', room: '1', score: 80 })
+    .insert({ id: 'T2', code: 'TX002', name: 'ทดสอบสอง', grade: 'M1', room: '2', score: 90 })
+    .update('T1', { score: 95, room: '3' })
+    .delete('T2');
+  assert.equal(tx.size(), 4);
+  const txRes = tx.commit();
+  assert.equal(txRes.ops, 4);
+  assert.equal(txRes.inserted.length, 2);
+  assert.equal(txRes.updated.length, 1);
+  assert.equal(txRes.deleted, 1);
+  assert.equal(students.findById('T1').score, 95);
+  assert.equal(students.findById('T1').room, '3');
+  assert.equal(students.findById('T2'), null);
+  assert.equal(students.healthCheck().ok, true);
+  assert.equal(tx.size(), 0);
+
+  // Verify transaction() helper & atomicity (no partial writes on UNIQUE_VIOLATION)
+  const countBeforeFail = students.count();
+  assert.throws(
+    () =>
+      students.transaction((t) => {
+        t.insert({ id: 'T3', code: 'TX003', name: 'ไม่ควรบันทึก', grade: 'M2', score: 50 });
+        t.insert({ id: 'T4', code: 'TX001', name: 'ซ้ำกับ T1', grade: 'M2', score: 60 }); // duplicate unique code
+      }),
+    (err) => err.code === DriveDB.ERROR_CODES.UNIQUE_VIOLATION
+  );
+  assert.equal(students.count(), countBeforeFail);
+  assert.equal(students.findById('T3'), null);
+  assert.equal(students.healthCheck().ok, true);
+
   if (enableParallelFetch) {
     assert.ok(getParallelBatchCalls() >= 5, `Expected parallel fetchAll calls >= 5, got ${getParallelBatchCalls()}`);
   }
   console.log(
-    `PASS [${driverLabel}] - all 12 test groups passed! (cache keys: ${cacheMap.size}` +
+    `PASS [${driverLabel}] - all 13 test groups passed! (cache keys: ${cacheMap.size}` +
       (enableParallelFetch ? `, parallel batches: ${getParallelBatchCalls()}` : '') +
       ')'
   );

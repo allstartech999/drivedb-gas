@@ -111,6 +111,20 @@ function benchWrite(rowCount) {
     return table.deleteMany(ids);
   }).ms;
 
+  summary.timingsMs.transactionMixed = benchTime_('transaction(10 ins + 10 upd + 5 del)', function () {
+    return table.transaction(function (tx) {
+      for (var ti = 1; ti <= 10; ti++) {
+        tx.insert({ code: 'TX' + ti, name: 'TX ' + ti, grade: 'M1', room: '1', score: 70 + ti, status: 'active' });
+      }
+      for (var tu = 1; tu <= 10; tu++) {
+        tx.update(String(tu), { score: 90 });
+      }
+      for (var td = 51; td <= 55; td++) {
+        tx.delete(String(td));
+      }
+    });
+  }).ms;
+
   summary.timingsMs.compact = benchTime_('compact()', function () {
     return table.compact();
   }).ms;

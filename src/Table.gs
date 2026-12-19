@@ -1026,6 +1026,323 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     };
   }
 
+  function rangeRemoveSafe_(arr, val, id, isUnsorted) {
+    if (!isUnsorted) {
+      Idx.rangeRemove(arr, val, id);
+      return;
+    }
+    var cVal = Idx.toComparable(val);
+    if (cVal === null) return;
+    var sid = String(id);
+    for (var i = 0; i < arr.length; i++) {
+      if (Idx.compareVals(arr[i][0], cVal) === 0 && String(arr[i][1]) === sid) {
+        arr.splice(i, 1);
+        return;
+      }
+    }
+  }
+
+  function buffer() {
+    var ops = [];
+
+    var tx = {
+      insert: function (record) {
+        ops.push({ type: 'insert', record: record });
+        return tx;
+      },
+      insertMany: function (records) {
+        if (!Array.isArray(records)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.insertMany expects an array of records');
+        }
+        for (var i = 0; i < records.length; i++) {
+          ops.push({ type: 'insert', record: records[i] });
+        }
+        return tx;
+      },
+      update: function (id, patch, options) {
+        ops.push({
+          type: 'update',
+          id: id,
+          patch: patch || {},
+          expectedVersion: options && options.expectedVersion
+        });
+        return tx;
+      },
+      updateMany: function (items, options) {
+        if (!Array.isArray(items)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.updateMany expects an array of { id, patch } objects');
+        }
+        for (var i = 0; i < items.length; i++) {
+          var entry = items[i];
+          ops.push({
+            type: 'update',
+            id: entry && entry.id,
+            patch: (entry && entry.patch) || {},
+            expectedVersion:
+              entry && entry.expectedVersion !== undefined
+                ? entry.expectedVersion
+                : options && options.expectedVersion
+          });
+        }
+        return tx;
+      },
+      delete: function (id) {
+        ops.push({ type: 'delete', id: id });
+        return tx;
+      },
+      deleteMany: function (ids) {
+        if (!Array.isArray(ids)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.deleteMany expects an array of IDs');
+        }
+        for (var i = 0; i < ids.length; i++) {
+          ops.push({ type: 'delete', id: ids[i] });
+        }
+        return tx;
+      },
+      size: function () {
+        return ops.length;
+      },
+      clear: function () {
+        ops = [];
+        return tx;
+      },
+      commit: function () {
+        if (ops.length === 0) {
+          return { inserted: [], updated: [], deleted: 0, notFound: [], ops: 0 };
+        }
+        var snapshot = ops;
+        return withLock_(function () {
+          var info = getTableInfo_();
+          var schema = getSchema_(info);
+          var meta = loadMeta_(true);
+          var indexes = loadBundle_(meta, schema, false);
+          var loadedShards = {};
+          var dirtyShards = {};
+          var dirtyRangeFields = {};
+          var indexChanged = false;
+          var mutated = false;
+          var shardNo = meta.activeShard || 1;
+          var now = schema.timestamps ? DriveDBInternal_.nowIso() : null;
+
+          var inserted = [];
+          var updatedList = [];
+          var deleted = 0;
+          var notFound = [];
+
+          function ensureShard_(sNo) {
+            if (!loadedShards[sNo]) {
+              loadedShards[sNo] = loadShard_(meta, sNo, false);
+            }
+            return loadedShards[sNo];
+          }
+
+          for (var o = 0; o < snapshot.length; o++) {
+            var op = snapshot[o];
+            if (op.type === 'insert') {
+              var doc = applyDefaultsAndValidate_(op.record, schema, meta, true);
+              var newId = String(doc[schema.primaryKey]);
+              if (indexes.pk[newId]) {
+                throw DriveDBInternal_.makeError(
+                  ERR.UNIQUE_VIOLATION,
+                  'Duplicate primary key "' + newId + '" in table "' + tableName + '"',
+                  { id: newId }
+                );
+              }
+              for (var u = 0; u < schema.unique.length; u++) {
+                var uf = schema.unique[u];
+                Idx.uniqueCheck(indexes.unique[uf], doc[uf], newId);
+              }
+              var activeShard = ensureShard_(shardNo);
+              if (activeShard.length >= schema.shardSize) {
+                shardNo += 1;
+                activeShard = ensureShard_(shardNo);
+              }
+              var pos = activeShard.length;
+              activeShard.push(doc);
+              dirtyShards[shardNo] = activeShard;
+              indexes.pk[newId] = [shardNo, pos];
+
+              for (var u2 = 0; u2 < schema.unique.length; u2++) {
+                var uf2 = schema.unique[u2];
+                Idx.uniqueSet(indexes.unique[uf2], doc[uf2], newId);
+              }
+              for (var ix = 0; ix < schema.indexes.length; ix++) {
+                var f = schema.indexes[ix];
+                Idx.invertedAdd(indexes.inverted[f], doc[f], newId, true);
+              }
+              for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+                var rf = schema.rangeIndexes[rg];
+                var cVal = Idx.toComparable(doc[rf]);
+                if (cVal !== null) {
+                  indexes.range[rf].push([cVal, newId]);
+                  dirtyRangeFields[rf] = true;
+                }
+              }
+              meta.rowCount = (meta.rowCount || 0) + 1;
+              indexChanged = true;
+              mutated = true;
+              inserted.push(stripInternal_(doc));
+            } else if (op.type === 'update') {
+              if (op.id === undefined || op.id === null) {
+                throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'Transaction update requires an id');
+              }
+              var uid = String(op.id);
+              var uLoc = indexes.pk[uid];
+              if (!uLoc) {
+                throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + uid + '" not found in "' + tableName + '"');
+              }
+              var uShardNo = uLoc[0];
+              var uPos = uLoc[1];
+              var uShardRows = ensureShard_(uShardNo);
+              var existing = uShardRows[uPos];
+              if (!existing || existing._d) {
+                throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + uid + '" not found in "' + tableName + '"');
+              }
+              if (op.expectedVersion !== undefined && existing._v !== op.expectedVersion) {
+                throw DriveDBInternal_.makeError(
+                  ERR.VERSION_CONFLICT,
+                  'Version conflict for record "' + uid + '"',
+                  { expected: op.expectedVersion, actual: existing._v }
+                );
+              }
+              var updated = DriveDBInternal_.shallowClone(existing);
+              var patchKeys = Object.keys(op.patch);
+              for (var pkIdx = 0; pkIdx < patchKeys.length; pkIdx++) {
+                var pkField = patchKeys[pkIdx];
+                if (pkField === schema.primaryKey || pkField === '_createdAt' || pkField === '_v' || pkField === '_d') {
+                  continue;
+                }
+                updated[pkField] = op.patch[pkField];
+              }
+              if (now) {
+                updated._updatedAt = now;
+              }
+              updated._v = (existing._v || 1) + 1;
+              applyDefaultsAndValidate_(updated, schema, meta, false, true);
+
+              for (var uu = 0; uu < schema.unique.length; uu++) {
+                var uuf = schema.unique[uu];
+                if (updated[uuf] !== existing[uuf]) {
+                  Idx.uniqueCheck(indexes.unique[uuf], updated[uuf], uid);
+                }
+              }
+              for (var uu2 = 0; uu2 < schema.unique.length; uu2++) {
+                var uuf2 = schema.unique[uu2];
+                if (updated[uuf2] !== existing[uuf2]) {
+                  Idx.uniqueRemove(indexes.unique[uuf2], existing[uuf2], uid);
+                  Idx.uniqueSet(indexes.unique[uuf2], updated[uuf2], uid);
+                  indexChanged = true;
+                }
+              }
+              for (var uix = 0; uix < schema.indexes.length; uix++) {
+                var ufi = schema.indexes[uix];
+                if (updated[ufi] !== existing[ufi]) {
+                  Idx.invertedRemove(indexes.inverted[ufi], existing[ufi], uid);
+                  Idx.invertedAdd(indexes.inverted[ufi], updated[ufi], uid);
+                  indexChanged = true;
+                }
+              }
+              for (var urg = 0; urg < schema.rangeIndexes.length; urg++) {
+                var urf = schema.rangeIndexes[urg];
+                if (updated[urf] !== existing[urf]) {
+                  rangeRemoveSafe_(indexes.range[urf], existing[urf], uid, !!dirtyRangeFields[urf]);
+                  var newCVal = Idx.toComparable(updated[urf]);
+                  if (newCVal !== null) {
+                    indexes.range[urf].push([newCVal, uid]);
+                    dirtyRangeFields[urf] = true;
+                  }
+                  indexChanged = true;
+                }
+              }
+              uShardRows[uPos] = updated;
+              dirtyShards[uShardNo] = uShardRows;
+              mutated = true;
+              updatedList.push(stripInternal_(updated));
+            } else if (op.type === 'delete') {
+              var did = String(op.id);
+              var dLoc = indexes.pk[did];
+              if (!dLoc) {
+                notFound.push(did);
+                continue;
+              }
+              var dShardNo = dLoc[0];
+              var dPos = dLoc[1];
+              var dShardRows = ensureShard_(dShardNo);
+              var dExisting = dShardRows[dPos];
+              if (!dExisting || dExisting._d) {
+                notFound.push(did);
+                continue;
+              }
+              dExisting._d = 1;
+              if (now) {
+                dExisting._updatedAt = now;
+              }
+              delete indexes.pk[did];
+              for (var du = 0; du < schema.unique.length; du++) {
+                var duf = schema.unique[du];
+                Idx.uniqueRemove(indexes.unique[duf], dExisting[duf], did);
+              }
+              for (var dix = 0; dix < schema.indexes.length; dix++) {
+                var dfi = schema.indexes[dix];
+                Idx.invertedRemove(indexes.inverted[dfi], dExisting[dfi], did);
+              }
+              for (var drg = 0; drg < schema.rangeIndexes.length; drg++) {
+                var drf = schema.rangeIndexes[drg];
+                rangeRemoveSafe_(indexes.range[drf], dExisting[drf], did, !!dirtyRangeFields[drf]);
+              }
+              dirtyShards[dShardNo] = dShardRows;
+              meta.rowCount = Math.max(0, (meta.rowCount || 0) - 1);
+              meta.tombstones = (meta.tombstones || 0) + 1;
+              indexChanged = true;
+              mutated = true;
+              deleted++;
+            }
+          }
+
+          var rangeKeys = Object.keys(dirtyRangeFields);
+          for (var rk = 0; rk < rangeKeys.length; rk++) {
+            indexes.range[rangeKeys[rk]].sort(Idx.comparePair);
+          }
+
+          if (mutated) {
+            meta.activeShard = shardNo;
+            meta.version = (meta.version || 0) + 1;
+            var pendingWrites = [];
+            var dirtyKeys = Object.keys(dirtyShards);
+            for (var d = 0; d < dirtyKeys.length; d++) {
+              pendingWrites.push(prepareShardWrite_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]));
+            }
+            if (indexChanged) {
+              pendingWrites.push(prepareBundleWrite_(meta, indexes));
+            }
+            pendingWrites.push(prepareMetaWrite_(meta));
+            flushWriteBatch_(pendingWrites);
+          }
+
+          ops = [];
+          return {
+            inserted: inserted,
+            updated: updatedList,
+            deleted: deleted,
+            notFound: notFound,
+            ops: snapshot.length
+          };
+        });
+      }
+    };
+
+    return tx;
+  }
+
+  function transaction(fn) {
+    if (typeof fn !== 'function') {
+      throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'transaction expects a callback function');
+    }
+    var tx = buffer();
+    fn(tx);
+    return tx.commit();
+  }
+
   return {
     name: tableName,
     insert: insert,
@@ -1040,6 +1357,8 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     updateMany: updateMany,
     delete: remove,
     deleteMany: deleteMany,
+    buffer: buffer,
+    transaction: transaction,
     rebuildIndex: rebuildIndex,
     compact: compact,
     healthCheck: healthCheck
