@@ -1183,7 +1183,7 @@
           <span>Quick Start</span>
         </div>
         <h2>วางไฟล์เดียว เริ่มเขียนโค้ดได้ทันที</h2>
-        <p class="sec-lead">คัดลอก <code>dist/DriveDB.gs</code> ไปวางใน GAS Editor และเปิด Service <strong>Drive API (v3)</strong></p>
+        <p class="sec-lead">เลือกใช้ได้ทั้งแบบ <strong>GAS Library</strong> (Script ID พร้อมใช้) หรือคัดลอก <code>dist/DriveDB.gs</code> และเปิด Service <strong>Drive API (v3)</strong></p>
       </div>
 
       <div class="tabs" role="tablist">
@@ -1198,6 +1198,13 @@
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
           </svg>
           <span>Atomic Transaction</span>
+        </button>
+        <button class="tab-btn" type="button" data-tab="lib">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+          </svg>
+          <span>GAS Library</span>
         </button>
         <button class="tab-btn" type="button" data-tab="sheet">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
@@ -1282,6 +1289,32 @@ tx.<span class="tk-f">commit</span>();</code></pre>
         </div>
       </div>
 
+      <div class="tab-panel" id="panel-lib">
+        <div class="code-wrap">
+          <div class="code-head">
+            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 3 · Identifier: DriveDB</span>
+            <button class="copy-btn" type="button" data-copy="code-lib">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>คัดลอก</span>
+            </button>
+          </div>
+          <pre id="code-lib"><code><span class="tk-c">// 1. ในโปรเจกต์ GAS กด "+" ที่ Libraries แล้ววาง Script ID นี้:</span>
+<span class="tk-c">//    1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3</span>
+<span class="tk-c">//    เลือก Version: 3  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
+
+<span class="tk-c">// 2. เชื่อมต่อฐานข้อมูล (เลือกใช้แบบใดแบบหนึ่ง)</span>
+<span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Zero-Config: สร้าง/จำโฟลเดอร์ "DriveDB"</span>
+<span class="tk-k">const</span> db2 = DriveDB.<span class="tk-f">connect</span>(<span class="tk-s">'SchoolDB'</span>);          <span class="tk-c">// ระบุชื่อโฟลเดอร์เอง</span>
+<span class="tk-k">const</span> db3 = DriveDB.<span class="tk-f">openById</span>(<span class="tk-s">'FOLDER_ID_OR_URL'</span>); <span class="tk-c">// แชร์ DB เดียวกันหลายโปรเจกต์</span>
+<span class="tk-k">const</span> db4 = DriveDB.<span class="tk-f">connectBesideSheet</span>();         <span class="tk-c">// วางโฟลเดอร์ DB คู่กับ Google Sheet</span>
+
+<span class="tk-c">// กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Drive (และ Sheets ถ้าใช้ connectBesideSheet / syncViewToSheet)</span></code></pre>
+        </div>
+      </div>
+
       <div class="tab-panel" id="panel-sheet">
         <div class="code-wrap">
           <div class="code-head">
@@ -1301,7 +1334,18 @@ tx.<span class="tk-f">commit</span>();</code></pre>
 db.<span class="tk-f">importFromSheet</span>(<span class="tk-s">'students'</span>, <span class="tk-s">'SPREADSHEET_ID'</span>, <span class="tk-s">'Sheet1'</span>, { batchSize: <span class="tk-n">500</span> });
 
 <span class="tk-c">// ส่งออกเฉพาะข้อมูลที่กรองแล้วกลับไปที่ Google Sheet</span>
-db.<span class="tk-f">exportToSheet</span>(<span class="tk-s">'students'</span>, <span class="tk-s">'SPREADSHEET_ID'</span>, <span class="tk-s">'Active'</span>, { status: <span class="tk-s">'active'</span> });</code></pre>
+db.<span class="tk-f">exportToSheet</span>(<span class="tk-s">'students'</span>, <span class="tk-s">'SPREADSHEET_ID'</span>, <span class="tk-s">'Active'</span>, { status: <span class="tk-s">'active'</span> });
+
+<span class="tk-c">// Option 1: Zero-impact read-only view (ข้ามทันทีถ้า version ไม่เปลี่ยน เหมาะกับ Trigger)</span>
+db.<span class="tk-f">syncViewToSheet</span>(<span class="tk-s">'students'</span>, <span class="tk-s">'SPREADSHEET_ID'</span>, <span class="tk-s">'ReportView'</span>, { status: <span class="tk-s">'active'</span> }, {
+  columns: [
+    { key: <span class="tk-s">'code'</span>, label: <span class="tk-s">'รหัส'</span> },
+    { key: <span class="tk-s">'name'</span>, label: <span class="tk-s">'ชื่อ-สกุล'</span> },
+    { key: <span class="tk-s">'score'</span>, label: <span class="tk-s">'คะแนน'</span> }
+  ],
+  orderBy: <span class="tk-s">'score'</span>,
+  order: <span class="tk-s">'desc'</span>
+});</code></pre>
         </div>
       </div>
     </section>

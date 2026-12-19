@@ -92,11 +92,16 @@ DriveDB/
 3. *(แนะนำอย่างยิ่ง)* เปิด **Services** → **Drive API (`v3`)** เพื่อใช้โหมดความเร็วสูงและ Parallel Write
 4. เรียกใช้ `DriveDB.connect()` ได้ทันที
 
-### วิธีที่ 2: Deploy เป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
-1. นำไฟล์ทั้งหมดใน [`src/`](./src/) ไปใส่ในโปรเจกต์ GAS (หรือใช้ `clasp push`)
-2. กด **Deploy → New deployment → Versioned library**
-3. ตั้งสิทธิ์แชร์โปรเจกต์ให้ผู้ใช้งานอื่นเข้าถึงได้
-4. ในโปรเจกต์ปลายทาง กด **`+` ที่ Libraries** → วาง `Script ID` → ตั้งชื่อ `DriveDB`
+### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
+
+> **Library Script ID:** `1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3`  
+> **Version ล่าสุด:** `3` · **Identifier:** `DriveDB`
+
+1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
+2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `3`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
+5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
 ### วิธีที่ 3: ใช้กับ `clasp`
 ```bash
