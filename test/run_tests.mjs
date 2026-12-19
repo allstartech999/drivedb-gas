@@ -214,13 +214,71 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
     };
   }
 
+  const sheets = new Map();
+  let sheetWriteCalls = 0;
+
+  function makeMockSheet(name) {
+    const cells = new Map();
+    let frozenRows = 0;
+    const keyOf = (r, c) => `${r}:${c}`;
+    const sheetObj = {
+      _cells: cells,
+      _getFrozenRows: () => frozenRows,
+      getName: () => name,
+      clearContents: () => {
+        cells.clear();
+      },
+      setFrozenRows: (n) => {
+        frozenRows = n;
+      },
+      getRange: (startRow, startCol, numRows, numCols) => ({
+        clearContent: () => {
+          for (let r = startRow; r < startRow + numRows; r++) {
+            for (let c = startCol; c < startCol + numCols; c++) {
+              cells.delete(keyOf(r, c));
+            }
+          }
+        },
+        setValues: (matrix) => {
+          sheetWriteCalls++;
+          for (let r = 0; r < matrix.length; r++) {
+            for (let c = 0; c < matrix[r].length; c++) {
+              cells.set(keyOf(startRow + r, startCol + c), matrix[r][c]);
+            }
+          }
+        }
+      }),
+      getCellValue: (r, c) => (cells.has(keyOf(r, c)) ? cells.get(keyOf(r, c)) : '')
+    };
+    return sheetObj;
+  }
+
+  sandbox.SpreadsheetApp = {
+    openById: () => ({
+      getSheetByName: (name) => (sheets.has(name) ? sheets.get(name) : null),
+      insertSheet: (name) => {
+        const s = makeMockSheet(name);
+        sheets.set(name, s);
+        return s;
+      }
+    })
+  };
+
   vm.createContext(sandbox);
   vm.runInContext(bundleCode, sandbox);
-  return { DriveDB: sandbox.DriveDB, files, folders, cacheMap, getParallelBatchCalls: () => parallelBatchCalls };
+  return {
+    DriveDB: sandbox.DriveDB,
+    files,
+    folders,
+    cacheMap,
+    sheets,
+    getSheetWriteCalls: () => sheetWriteCalls,
+    getParallelBatchCalls: () => parallelBatchCalls
+  };
 }
 
 function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enableParallelFetch = false) {
-  const { DriveDB, cacheMap, getParallelBatchCalls } = createMockEnv({
+  const { DriveDB, cacheMap, sheets, getSheetWriteCalls, getParallelBatchCalls } = createMockEnv({
     enableDriveV3,
     simulateV3ArrayBug,
     enableParallelFetch
@@ -411,11 +469,66 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false, enable
   assert.equal(students.findById('T3'), null);
   assert.equal(students.healthCheck().ok, true);
 
+  // 14. SheetBridge Option 1: syncViewToSheet (version-gated, columns mapping, preserveOutside, freezeHeader)
+  const vBefore = students.getVersion();
+  assert.ok(vBefore > 0);
+  const viewRes1 = db.syncViewToSheet('students', 'MOCK_SS', 'StudentsView', { grade: 'M1' }, {
+    columns: [
+      { key: 'code', label: 'รหัส' },
+      { key: 'name', label: 'ชื่อ' },
+      { key: 'score', label: 'คะแนน' }
+    ],
+    orderBy: 'score',
+    order: 'desc'
+  });
+  assert.equal(viewRes1.skipped, false);
+  assert.equal(viewRes1.version, vBefore);
+  assert.equal(viewRes1.columns, 3);
+  const viewSheet = sheets.get('StudentsView');
+  assert.equal(viewSheet._getFrozenRows(), 1);
+  assert.equal(viewSheet.getCellValue(1, 1), 'รหัส');
+  assert.equal(viewSheet.getCellValue(1, 2), 'ชื่อ');
+  assert.equal(viewSheet.getCellValue(1, 3), 'คะแนน');
+
+  // Put a user formula outside the exported table range (column 5)
+  viewSheet.getRange(1, 5, 1, 1).setValues([['=SUM(C2:C100)']]);
+  const writesBeforeSkip = getSheetWriteCalls();
+
+  // Calling again without any DB change must skip without touching SpreadsheetApp
+  const viewResSkip = db.syncViewToSheet('students', 'MOCK_SS', 'StudentsView', { grade: 'M1' }, {
+    columns: [
+      { key: 'code', label: 'รหัส' },
+      { key: 'name', label: 'ชื่อ' },
+      { key: 'score', label: 'คะแนน' }
+    ]
+  });
+  assert.equal(viewResSkip.skipped, true);
+  assert.equal(viewResSkip.reason, 'unchanged');
+  assert.equal(getSheetWriteCalls(), writesBeforeSkip);
+
+  // After mutating the DB, version bumps and syncViewToSheet re-exports while preserving column 5 formula
+  students.insert({ id: 'V1', code: 'VIEW01', name: 'นักเรียนใหม่', grade: 'M1', room: '1', score: 100 });
+  const vAfter = students.getVersion();
+  assert.ok(vAfter > vBefore);
+  const viewRes2 = db.syncViewToSheet('students', 'MOCK_SS', 'StudentsView', { grade: 'M1' }, {
+    columns: [
+      { key: 'code', label: 'รหัส' },
+      { key: 'name', label: 'ชื่อ' },
+      { key: 'score', label: 'คะแนน' }
+    ],
+    orderBy: 'score',
+    order: 'desc'
+  });
+  assert.equal(viewRes2.skipped, false);
+  assert.equal(viewRes2.version, vAfter);
+  assert.equal(viewSheet.getCellValue(2, 1), 'VIEW01');
+  assert.equal(viewSheet.getCellValue(1, 5), '=SUM(C2:C100)');
+
   if (enableParallelFetch) {
     assert.ok(getParallelBatchCalls() >= 5, `Expected parallel fetchAll calls >= 5, got ${getParallelBatchCalls()}`);
   }
   console.log(
-    `PASS [${driverLabel}] - all 13 test groups passed! (cache keys: ${cacheMap.size}` +
+    `PASS [${driverLabel}] - all 14 test groups passed! (cache keys: ${cacheMap.size}` +
       (enableParallelFetch ? `, parallel batches: ${getParallelBatchCalls()}` : '') +
       ')'
   );

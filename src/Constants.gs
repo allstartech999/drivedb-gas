@@ -13,6 +13,7 @@ DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS = 15000;
 DriveDBInternal_.CACHE_CHUNK_BYTES = 80000; // safe margin below GAS 100 KB limit
 DriveDBInternal_.CACHE_TTL_SEC = 21600;     // 6 hours max for CacheService
 DriveDBInternal_.DEFAULT_PROP_KEY = 'DRIVEDB_DEFAULT_FOLDER_ID';
+DriveDBInternal_.SHEET_EXPORT_PROP_PREFIX = 'ddb:sheet_export:';
 
 DriveDBInternal_.ERROR_CODES = {
   LOCK_TIMEOUT: 'LOCK_TIMEOUT',

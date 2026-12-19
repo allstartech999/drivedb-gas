@@ -202,6 +202,15 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
         options
       );
     },
+    syncViewToSheet: function (tableName, spreadsheetId, sheetName, filter, options) {
+      return DriveDBInternal_.SheetBridge.syncViewToSheet(
+        dbHandle.table(tableName),
+        spreadsheetId,
+        sheetName,
+        filter,
+        options
+      );
+    },
     clearCache: function () {
       cache.clearRam();
     },

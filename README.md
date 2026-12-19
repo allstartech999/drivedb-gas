@@ -3,7 +3,7 @@
 [![Engine](https://img.shields.io/badge/version-1.0.0-2563eb.svg)](./dist/DriveDB.gs)
 [![Runtime](https://img.shields.io/badge/GAS%20Runtime-V8-34a853.svg)](https://developers.google.com/apps-script)
 [![Docs](https://img.shields.io/badge/GitHub%20Pages-Live%20Docs-0ea5e9.svg)](https://allstartech999.github.io/drivedb-gas/)
-[![Tests](https://img.shields.io/badge/tests-13%20groups%20%C3%97%204%20drivers-16a34a.svg)](./test/run_tests.mjs)
+[![Tests](https://img.shields.io/badge/tests-14%20groups%20%C3%97%204%20drivers-16a34a.svg)](./test/run_tests.mjs)
 
 ฐานข้อมูลแบบ **Plug & Play** สำหรับ **Google Apps Script (V8)** ที่เก็บข้อมูลและ Index ไว้บน **Google Drive** ใช้งานได้ทันทีทั้งแบบ **Single-File Drop-In** (`dist/DriveDB.gs`) และ **GAS Library** (`src/`)
 
@@ -23,7 +23,7 @@
 * **4 Index Types (Bundled in `_idx_bundle.json`):** Primary Key (`O(1)`), Unique (`O(1)`), Inverted (`=`, `in`), และ Range Index (`gt`, `gte`, `lt`, `lte` + `orderBy`/`limit` pushdown)
 * **Atomic Transactions & Batch Buffer:** รวม `insert` + `update` + `delete` หลายคำสั่งไว้ใน RAM แล้ว `.commit()` ลง Drive รอบเดียว พร้อม rollback อัตโนมัติหากติด error
 * **Reliability:** รองรับ `LockService`, Optimistic Locking (`_v` / `expectedVersion`), Soft Delete (Tombstone), `compact()`, `rebuildIndex()`, `healthCheck()`, และ Schema Evolution
-* **Google Sheets Bridge:** `importFromSheet()` และ `exportToSheet()` ในตัว
+* **Google Sheets Bridge:** `importFromSheet()`, `exportToSheet()`, และ `syncViewToSheet()` (version-gated, zero-impact read-only view) ในตัว
 
 ---
 
@@ -216,6 +216,17 @@ students.rebuildIndex();    // สร้าง _idx_bundle.json ใหม่จ�
 
 db.importFromSheet('students', 'SPREADSHEET_ID', 'Sheet1', { batchSize: 500 });
 db.exportToSheet('students', 'SPREADSHEET_ID', 'Exported', { status: 'active' });
+// Option 1: Zero-impact read-only view (เหมาะกับ Time-driven trigger)
+db.syncViewToSheet('students', 'SPREADSHEET_ID', 'ReportView', { status: 'active' }, {
+  columns: [
+    { key: 'code', label: 'รหัส' },
+    { key: 'name', label: 'ชื่อ-สกุล' },
+    { key: 'score', label: 'คะแนน' }
+  ],
+  orderBy: 'score',
+  order: 'desc'
+});
+students.getVersion();      // อ่าน version จาก _meta.json (L1/L2 cache)
 db.clearCache();            // ล้าง L1 RAM cache ใน execution ปัจจุบัน
 db.info();                  // ข้อมูล engineVersion, dbId, folderId, driver, tables
 ```
@@ -259,7 +270,7 @@ drivedb-gas/
 │   ├── CacheLayer.gs         # L1 RAM + L2 Single-Key / Chunked CacheService
 │   ├── IndexEngine.gs        # PK / Unique / Inverted / Range Index + pushdown
 │   ├── Table.gs              # CRUD, Sharding, Transaction/Buffer, Compact, Rebuild
-│   ├── SheetBridge.gs        # importFromSheet / exportToSheet
+│   ├── SheetBridge.gs        # importFromSheet / exportToSheet / syncViewToSheet
 │   ├── DriveDB.gs            # Public Factory API (connect / openById / create)
 │   ├── Benchmark.gs          # benchWrite() / benchReadL2() / benchSingleInsert()
 │   └── Test.gs               # Smoke test ใน GAS Editor

@@ -1011,7 +1011,7 @@
             </svg>
           </div>
           <h3>Sheets Bridge &amp; Tools</h3>
-          <p>มาพร้อม <code>importFromSheet()</code>, <code>exportToSheet()</code>, Soft Delete, <code>compact()</code>, <code>rebuildIndex()</code> และ Schema Evolution</p>
+          <p>มาพร้อม <code>importFromSheet()</code>, <code>exportToSheet()</code>, <code>syncViewToSheet()</code>, Soft Delete, <code>compact()</code>, <code>rebuildIndex()</code> และ Schema Evolution</p>
         </div>
       </div>
     </section>
@@ -1349,7 +1349,7 @@ db.<span class="tk-f">exportToSheet</span>(<span class="tk-s">'students'</span>,
             <tr><td><span class="cat bg-pink-soft">DEL</span></td><td><code>table.delete(id)</code> / <code>deleteMany(ids)</code></td><td>Soft delete (tombstone) และอัปเดตทุก index</td></tr>
             <tr><td><span class="cat bg-violet-soft">TX</span></td><td><code>table.buffer()</code> / <code>table.transaction(fn)</code></td><td>รวมหลายคำสั่งแล้ว commit parallel รอบเดียวแบบ Atomic</td></tr>
             <tr><td><span class="cat bg-amber-soft">OPS</span></td><td><code>table.compact()</code> / <code>rebuildIndex()</code> / <code>healthCheck()</code></td><td>บำรุงรักษา เคลียร์ tombstone และตรวจสุขภาพ index</td></tr>
-            <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code></td><td>นำเข้าและส่งออกข้อมูลกับ Google Sheets</td></tr>
+            <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code> / <code>syncViewToSheet(...)</code></td><td>นำเข้าและส่งออกข้อมูลกับ Google Sheets (รองรับ version-gated view)</td></tr>
           </tbody>
         </table>
       </div>

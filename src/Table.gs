@@ -1343,8 +1343,14 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     return tx.commit();
   }
 
+  function getVersion() {
+    var meta = loadMeta_(false, true);
+    return meta && typeof meta.version === 'number' ? meta.version : 0;
+  }
+
   return {
     name: tableName,
+    getVersion: getVersion,
     insert: insert,
     insertMany: insertMany,
     upsert: upsert,
