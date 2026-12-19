@@ -60,8 +60,9 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   function saveMeta_(meta) {
     var info = getTableInfo_();
     meta.updatedAt = DriveDBInternal_.nowIso();
-    Storage.writeJsonFile(info.metaFileId, meta);
-    cache.set(metaCacheKey_(), meta);
+    var text = JSON.stringify(meta);
+    Storage.writeJsonFile(info.metaFileId, meta, text);
+    cache.set(metaCacheKey_(), meta, undefined, text);
   }
 
   function getIndexVersion_(meta, fileKey) {
@@ -147,14 +148,15 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     var info = getTableInfo_();
     if (!meta.indexVersions) meta.indexVersions = {};
     meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
+    var text = JSON.stringify(bundle);
     if (!meta.indexFiles.bundle) {
-      var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle);
+      var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
       meta.indexFiles.bundle = fNew.id;
     } else {
-      Storage.writeJsonFile(meta.indexFiles.bundle, bundle);
+      Storage.writeJsonFile(meta.indexFiles.bundle, bundle, text);
     }
     // Write-through cache under the new version key so immediate reads hit L1/L2
-    cache.set(idxCacheKey_(meta, 'bundle'), bundle);
+    cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text);
     return meta.indexFiles.bundle;
   }
 
@@ -194,18 +196,19 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   function saveShard_(meta, shardNo, rows) {
     var info = getTableInfo_();
     var shardKey = String(shardNo);
-    // Wrap rows in an object so GAS Drive v3 alt=media never throws Response Code: 200 on top-level arrays
-    var payload = { _s: 1, rows: rows };
+    // Serialize rows once and wrap in an object so GAS Drive v3 alt=media never throws Response Code: 200 on top-level arrays
+    var rowsText = JSON.stringify(rows);
+    var payloadText = '{"_s":1,"rows":' + rowsText + '}';
     if (!meta.shards[shardKey]) {
-      var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, payload);
+      var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
       meta.shards[shardKey] = created.id;
       meta.shardVersions[shardKey] = 1;
     } else {
-      Storage.writeJsonFile(meta.shards[shardKey], payload);
+      Storage.writeJsonFile(meta.shards[shardKey], null, payloadText);
       meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
     }
     var cKey = 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey];
-    cache.set(cKey, rows);
+    cache.set(cKey, rows, undefined, rowsText);
   }
 
   function getSchema_(info) {
@@ -223,8 +226,8 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     };
   }
 
-  function applyDefaultsAndValidate_(record, schema, meta, isInsert) {
-    var out = DriveDBInternal_.clone(record);
+  function applyDefaultsAndValidate_(record, schema, meta, isInsert, skipClone) {
+    var out = skipClone ? record : DriveDBInternal_.clone(record);
     if (!out || typeof out !== 'object' || Array.isArray(out)) {
       throw DriveDBInternal_.makeError(ERR.VALIDATION_ERROR, 'Record must be a plain object');
     }
@@ -400,7 +403,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
         }
         for (var ix = 0; ix < schema.indexes.length; ix++) {
           var f = schema.indexes[ix];
-          Idx.invertedAdd(indexes.inverted[f], doc[f], id);
+          Idx.invertedAdd(indexes.inverted[f], doc[f], id, true);
         }
         for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
           var rf = schema.rangeIndexes[rg];
@@ -490,6 +493,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     var fields = Object.keys(filterObj);
 
     var candidateLists = [];
+    var pushedDownRange = false;
 
     for (var i = 0; i < fields.length; i++) {
       var field = fields[i];
@@ -534,7 +538,29 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
         (val.gt !== undefined || val.gte !== undefined || val.lt !== undefined || val.lte !== undefined)
       ) {
         var rIdx = rangeMap[field] || [];
-        candidateLists.push(Idx.rangeQuery(rIdx, val));
+        var canPushdown =
+          fields.length === 1 &&
+          options &&
+          options.orderBy === field &&
+          options.limit !== undefined &&
+          val.eq === undefined &&
+          val.ne === undefined &&
+          val.in === undefined &&
+          val.contains === undefined &&
+          val.startsWith === undefined;
+        if (canPushdown) {
+          pushedDownRange = true;
+          var desc = String(options.order || 'asc').toLowerCase() === 'desc';
+          candidateLists.push(
+            Idx.rangeQuery(rIdx, val, {
+              desc: desc,
+              offset: options.offset || 0,
+              limit: options.limit
+            })
+          );
+        } else {
+          candidateLists.push(Idx.rangeQuery(rIdx, val));
+        }
       }
     }
 
@@ -545,6 +571,17 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       rows = fetchRowsByIds_(meta, pk, candidateIds, true);
     } else {
       rows = loadAllActiveRows_(meta, pk, false, true);
+    }
+
+    if (pushedDownRange) {
+      // Already filtered & sliced to exact offset/limit in range index; sort only the small slice
+      return applySortSlice_(rows, {
+        orderBy: options.orderBy,
+        order: options.order,
+        select: options.select,
+        offset: 0,
+        limit: options.limit
+      });
     }
 
     var canEarlyExit = !(options && options.orderBy) && options && options.limit !== undefined;
@@ -627,7 +664,6 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
           );
         }
 
-        var oldCopy = DriveDBInternal_.shallowClone(existing);
         var updated = DriveDBInternal_.shallowClone(existing);
         var patchKeys = Object.keys(patch);
         for (var i = 0; i < patchKeys.length; i++) {
@@ -643,34 +679,34 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
         }
         updated._v = (existing._v || 1) + 1;
 
-        applyDefaultsAndValidate_(updated, schema, meta, false);
+        applyDefaultsAndValidate_(updated, schema, meta, false, true);
 
         for (var u = 0; u < schema.unique.length; u++) {
           var uf = schema.unique[u];
-          if (updated[uf] !== oldCopy[uf]) {
+          if (updated[uf] !== existing[uf]) {
             Idx.uniqueCheck(indexes.unique[uf], updated[uf], sid);
           }
         }
         for (var u2 = 0; u2 < schema.unique.length; u2++) {
           var uf2 = schema.unique[u2];
-          if (updated[uf2] !== oldCopy[uf2]) {
-            Idx.uniqueRemove(indexes.unique[uf2], oldCopy[uf2], sid);
+          if (updated[uf2] !== existing[uf2]) {
+            Idx.uniqueRemove(indexes.unique[uf2], existing[uf2], sid);
             Idx.uniqueSet(indexes.unique[uf2], updated[uf2], sid);
             indexChanged = true;
           }
         }
         for (var ix = 0; ix < schema.indexes.length; ix++) {
           var f = schema.indexes[ix];
-          if (updated[f] !== oldCopy[f]) {
-            Idx.invertedRemove(indexes.inverted[f], oldCopy[f], sid);
+          if (updated[f] !== existing[f]) {
+            Idx.invertedRemove(indexes.inverted[f], existing[f], sid);
             Idx.invertedAdd(indexes.inverted[f], updated[f], sid);
             indexChanged = true;
           }
         }
         for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
           var rf = schema.rangeIndexes[rg];
-          if (updated[rf] !== oldCopy[rf]) {
-            Idx.rangeRemove(indexes.range[rf], oldCopy[rf], sid);
+          if (updated[rf] !== existing[rf]) {
+            Idx.rangeRemove(indexes.range[rf], existing[rf], sid);
             Idx.rangeInsert(indexes.range[rf], updated[rf], sid);
             indexChanged = true;
           }
@@ -824,7 +860,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
           }
           for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
             var f = schema.indexes[ix2];
-            Idx.invertedAdd(inverted[f], row[f], id);
+            Idx.invertedAdd(inverted[f], row[f], id, true);
           }
           for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
             var rf = schema.rangeIndexes[rg2];
@@ -894,7 +930,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
           }
           for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
             var f = schema.indexes[ix2];
-            Idx.invertedAdd(bundle.inverted[f], row[f], id);
+            Idx.invertedAdd(bundle.inverted[f], row[f], id, true);
           }
           for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
             var rf = schema.rangeIndexes[rg2];

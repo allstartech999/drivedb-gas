@@ -257,6 +257,33 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false) {
     ['สมหญิง', 'สมชาย']
   );
 
+  // Range index orderBy + limit + offset pushdown (desc & asc)
+  const top1 = students.where(
+    { score: { gte: 70 } },
+    { orderBy: 'score', order: 'desc', limit: 1, select: ['name', 'score'] }
+  );
+  assert.deepEqual(Array.from(top1.map((r) => r.name)), ['ปิติ']);
+
+  const top2Offset1 = students.where(
+    { score: { gte: 70 } },
+    { orderBy: 'score', order: 'desc', offset: 1, limit: 2, select: ['name', 'score'] }
+  );
+  assert.deepEqual(Array.from(top2Offset1.map((r) => r.name)), ['สมหญิง', 'สมชาย']);
+
+  const asc2 = students.where(
+    { score: { gte: 70 } },
+    { orderBy: 'score', order: 'asc', offset: 1, limit: 2, select: ['name', 'score'] }
+  );
+  assert.deepEqual(Array.from(asc2.map((r) => r.name)), ['สมชาย', 'สมหญิง']);
+
+  // Verify single-key fast path in L2 cache (no :m key for small table meta)
+  const metaKeys = [...cacheMap.keys()].filter((k) => k.includes('students:meta'));
+  assert.ok(metaKeys.length === 1 && !metaKeys[0].endsWith(':m'), `Expected single-key meta cache, got ${metaKeys}`);
+
+  // Verify cold L1 RAM clear still reads back from L2 single-key cache cleanly
+  db.clearCache();
+  assert.equal(students.findById('2').name, 'สมหญิง');
+
   const inRooms = students.where({ room: { in: ['2'] }, status: 'active' });
   assert.equal(inRooms.length, 2);
 

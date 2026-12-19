@@ -106,7 +106,7 @@ DriveDBInternal_.IndexEngine = (function () {
     }
   }
 
-  function rangeQuery_(arr, cond) {
+  function rangeQuery_(arr, cond, sliceOpts) {
     var start = 0;
     var end = arr.length;
     if (cond.gt !== undefined) {
@@ -122,13 +122,32 @@ DriveDBInternal_.IndexEngine = (function () {
       end = Math.min(end, upperBound_(arr, toComparable_(cond.lte)));
     }
     var ids = [];
+    if (sliceOpts && sliceOpts.limit !== undefined) {
+      var offset = sliceOpts.offset || 0;
+      var limit = sliceOpts.limit;
+      if (limit <= 0 || start >= end) return ids;
+      if (sliceOpts.desc) {
+        var dEnd = Math.max(start, end - offset);
+        var dStart = Math.max(start, dEnd - limit);
+        for (var d = dEnd - 1; d >= dStart; d--) {
+          ids.push(arr[d][1]);
+        }
+      } else {
+        var aStart = Math.min(end, start + offset);
+        var aEnd = Math.min(end, aStart + limit);
+        for (var a = aStart; a < aEnd; a++) {
+          ids.push(arr[a][1]);
+        }
+      }
+      return ids;
+    }
     for (var i = start; i < end; i++) {
       ids.push(arr[i][1]);
     }
     return ids;
   }
 
-  function invertedAdd_(idx, val, id) {
+  function invertedAdd_(idx, val, id, skipDupCheck) {
     if (isNullish_(val)) return;
     var key = toKey_(val);
     var sid = String(id);
@@ -136,9 +155,10 @@ DriveDBInternal_.IndexEngine = (function () {
       idx[key] = [sid];
       return;
     }
-    if (idx[key].indexOf(sid) === -1) {
-      idx[key].push(sid);
+    if (!skipDupCheck && idx[key].indexOf(sid) !== -1) {
+      return;
     }
+    idx[key].push(sid);
   }
 
   function invertedRemove_(idx, val, id) {

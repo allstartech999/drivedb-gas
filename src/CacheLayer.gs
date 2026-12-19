@@ -58,7 +58,14 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     var cache = getScriptCache_();
     if (!cache) return undefined;
     try {
-      var metaRaw = cache.get(fullKey + ':m');
+      // Single RPC covers both single-key fast path (<= 80 KB) and chunked metadata lookup
+      var probe = cache.getAll([fullKey, fullKey + ':m']);
+      if (probe[fullKey] !== undefined && probe[fullKey] !== null) {
+        var singleParsed = JSON.parse(probe[fullKey]);
+        ram[fullKey] = singleParsed;
+        return singleParsed;
+      }
+      var metaRaw = probe[fullKey + ':m'];
       if (!metaRaw) return undefined;
       var count = parseInt(metaRaw, 10);
       if (!count || count < 1) return undefined;
@@ -102,25 +109,31 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     return val === null ? null : DriveDBInternal_.clone(val);
   }
 
-  function set(key, value, ttlSec) {
+  function set(key, value, ttlSec, preSerializedText) {
     if (!isEnabled) return;
     var fullKey = makeKey_(key);
     var text = null;
     var cache = getScriptCache_();
     if (cache) {
       try {
-        text = JSON.stringify(value);
+        text = typeof preSerializedText === 'string' ? preSerializedText : JSON.stringify(value);
         // Reuse the single stringify for L1 isolation when L2 is active
         ram[fullKey] = JSON.parse(text);
         var chunks = splitIntoChunks_(text);
-        // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
-        if (chunks.length <= 25) {
+        var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
+        if (chunks.length === 1) {
+          // Single-key fast path: avoids storing/reading separate :m metadata key
+          var singleMap = {};
+          singleMap[fullKey] = chunks[0];
+          cache.putAll(singleMap, ttl);
+        } else if (chunks.length <= 25) {
+          // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
           var map = {};
           map[fullKey + ':m'] = String(chunks.length);
           for (var i = 0; i < chunks.length; i++) {
             map[fullKey + ':' + i] = chunks[i];
           }
-          cache.putAll(map, ttlSec || DriveDBInternal_.CACHE_TTL_SEC);
+          cache.putAll(map, ttl);
         }
       } catch (e) {
         if (!Object.prototype.hasOwnProperty.call(ram, fullKey)) {
@@ -129,7 +142,10 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
       }
       return;
     }
-    ram[fullKey] = DriveDBInternal_.clone(value);
+    ram[fullKey] =
+      typeof preSerializedText === 'string'
+        ? JSON.parse(preSerializedText)
+        : DriveDBInternal_.clone(value);
   }
 
   function remove(key) {
@@ -139,7 +155,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     if (!cache) return;
     try {
       var metaRaw = cache.get(fullKey + ':m');
-      var keys = [fullKey + ':m'];
+      var keys = [fullKey, fullKey + ':m'];
       if (metaRaw) {
         var count = parseInt(metaRaw, 10);
         for (var i = 0; i < count; i++) {

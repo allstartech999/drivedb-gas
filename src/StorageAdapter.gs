@@ -89,8 +89,8 @@ DriveDBInternal_.Storage = (function () {
     return null;
   }
 
-  function createJsonFile(name, parentFolderId, data) {
-    var text = JSON.stringify(data);
+  function createJsonFile(name, parentFolderId, data, serializedText) {
+    var text = typeof serializedText === 'string' ? serializedText : JSON.stringify(data);
     if (hasDriveV3_()) {
       var blob = Utilities.newBlob(text, 'application/json', name);
       var meta = { name: name, mimeType: 'application/json' };
@@ -133,8 +133,8 @@ DriveDBInternal_.Storage = (function () {
     return JSON.parse(text);
   }
 
-  function writeJsonFile(fileId, data) {
-    var text = JSON.stringify(data);
+  function writeJsonFile(fileId, data, serializedText) {
+    var text = typeof serializedText === 'string' ? serializedText : JSON.stringify(data);
     if (hasDriveV3_()) {
       var blob = Utilities.newBlob(text, 'application/json');
       Drive.Files.update({}, fileId, blob, { fields: 'id' });
