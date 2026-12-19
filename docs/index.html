@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="th" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DriveDB for Google Apps Script — Documentation</title>
+  <meta name="description" content="ฐานข้อมูลแบบ Plug & Play สำหรับ Google Apps Script (V8) ที่เก็บข้อมูลและ Index ไว้บน Google Drive พร้อม Parallel Writes และ 2-Layer Cache" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Thai:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-alt: #f1f5f9;
+      --text: #0f172a;
+      --muted: #475569;
+      --border: #e2e8f0;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --primary-soft: #eff6ff;
+      --accent: #0ea5e9;
+      --success: #16a34a;
+      --success-soft: #f0fdf4;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --bar-old: #94a3b8;
+      --bar-new: #2563eb;
+      --shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 8px 24px rgba(15, 23, 42, 0.04);
+      --radius: 14px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-alt: #1e293b;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --border: #1f2937;
+      --primary: #60a5fa;
+      --primary-hover: #93c5fd;
+      --primary-soft: rgba(59, 130, 246, 0.14);
+      --accent: #38bdf8;
+      --success: #4ade80;
+      --success-soft: rgba(34, 197, 94, 0.12);
+      --code-bg: #020617;
+      --code-text: #e2e8f0;
+      --bar-old: #475569;
+      --bar-new: #38bdf8;
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.35), 0 10px 30px rgba(0, 0, 0, 0.25);
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "IBM Plex Sans Thai", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    /* Navbar */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      backdrop-filter: blur(12px);
+      background: color-mix(in srgb, var(--surface) 88%, transparent);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0.75rem 1.25rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      font-weight: 700;
+      font-size: 1.1rem;
+      color: var(--text);
+      text-decoration: none;
+    }
+    .brand:hover { text-decoration: none; }
+    .brand-badge {
+      background: linear-gradient(135deg, #2563eb, #0ea5e9);
+      color: #fff;
+      padding: 0.25rem 0.55rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      font-family: "JetBrains Mono", monospace;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 1.1rem;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 0.92rem;
+    }
+    .nav-links a:hover { color: var(--text); text-decoration: none; }
+    .theme-btn {
+      border: 1px solid var(--border);
+      background: var(--surface-alt);
+      color: var(--text);
+      padding: 0.35rem 0.7rem;
+      border-radius: 8px;
+      cursor: pointer;
+      font: inherit;
+      font-size: 0.85rem;
+    }
+
+    /* Hero */
+    .hero {
+      background:
+        radial-gradient(circle at 15% 20%, rgba(37, 99, 235, 0.14), transparent 45%),
+        radial-gradient(circle at 85% 10%, rgba(14, 165, 233, 0.14), transparent 40%);
+      border-bottom: 1px solid var(--border);
+      padding: 4.5rem 1.25rem 3.75rem;
+    }
+    .hero-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.28rem 0.8rem;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: var(--primary-soft);
+      color: var(--primary);
+      margin-bottom: 1.25rem;
+    }
+    .hero h1 {
+      margin: 0 0 1rem;
+      font-size: clamp(2rem, 4.5vw, 3.1rem);
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+    }
+    .hero p {
+      margin: 0 0 1.75rem;
+      max-width: 680px;
+      color: var(--muted);
+      font-size: 1.1rem;
+    }
+    .hero-actions {
+      display: flex;
+      gap: 0.8rem;
+      flex-wrap: wrap;
+      margin-bottom: 2.5rem;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.45rem;
+      padding: 0.7rem 1.3rem;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 0.95rem;
+      border: 1px solid transparent;
+      transition: transform 0.12s ease, background 0.12s ease;
+    }
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+    .btn-primary {
+      background: #2563eb;
+      color: #fff;
+    }
+    .btn-primary:hover { background: #1d4ed8; }
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      border-color: var(--border);
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 1rem;
+    }
+    .stat-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.1rem 1.25rem;
+      box-shadow: var(--shadow);
+    }
+    .stat-val {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 1.55rem;
+      font-weight: 700;
+      color: var(--primary);
+      line-height: 1.2;
+    }
+    .stat-label {
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 0.25rem;
+    }
+
+    /* Main Layout */
+    main {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 2.75rem 1.25rem 4rem;
+    }
+    section {
+      margin-bottom: 3.5rem;
+      scroll-margin-top: 76px;
+    }
+    section h2 {
+      font-size: 1.65rem;
+      margin: 0 0 0.5rem;
+      letter-spacing: -0.01em;
+    }
+    .sec-lead {
+      color: var(--muted);
+      margin: 0 0 1.5rem;
+      max-width: 720px;
+    }
+
+    /* Cards Grid */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 1rem;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.35rem;
+      box-shadow: var(--shadow);
+    }
+    .card h3 {
+      margin: 0 0 0.45rem;
+      font-size: 1.05rem;
+    }
+    .card p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.94rem;
+    }
+
+    /* Code Blocks */
+    .code-wrap {
+      position: relative;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border-radius: 12px;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      overflow: hidden;
+      margin: 0.85rem 0 1.25rem;
+    }
+    .code-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 0.5rem 0.9rem;
+      background: rgba(255, 255, 255, 0.04);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.78rem;
+      color: #94a3b8;
+    }
+    .copy-btn {
+      background: rgba(255, 255, 255, 0.08);
+      color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 6px;
+      padding: 0.2rem 0.6rem;
+      font-size: 0.75rem;
+      cursor: pointer;
+      font-family: "IBM Plex Sans Thai", sans-serif;
+    }
+    .copy-btn:hover { background: rgba(255, 255, 255, 0.16); }
+    pre {
+      margin: 0;
+      padding: 1rem 1.1rem;
+      overflow-x: auto;
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.85rem;
+      line-height: 1.6;
+    }
+    code {
+      font-family: "JetBrains Mono", monospace;
+      font-size: 0.88em;
+    }
+    p code, li code, td code {
+      background: var(--surface-alt);
+      padding: 0.12rem 0.38rem;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+    }
+
+    /* Benchmark Bars */
+    .bench-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.5rem;
+      box-shadow: var(--shadow);
+    }
+    .bench-legend {
+      display: flex;
+      gap: 1.25rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 1.25rem;
+      flex-wrap: wrap;
+    }
+    .dot {
+      display: inline-block;
+      width: 11px;
+      height: 11px;
+      border-radius: 3px;
+      margin-right: 0.35rem;
+      vertical-align: middle;
+    }
+    .bench-row {
+      margin-bottom: 0.95rem;
+    }
+    .bench-row:last-child { margin-bottom: 0; }
+    .bench-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.88rem;
+      margin-bottom: 0.3rem;
+      gap: 0.5rem;
+    }
+    .bench-name { font-family: "JetBrains Mono", monospace; font-weight: 500; }
+    .bench-diff { color: var(--success); font-weight: 600; font-size: 0.82rem; }
+    .bar-track {
+      background: var(--surface-alt);
+      border-radius: 6px;
+      height: 10px;
+      overflow: hidden;
+      margin-bottom: 4px;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 6px;
+    }
+
+    /* Tables */
+    .table-wrap {
+      overflow-x: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.92rem;
+    }
+    th, td {
+      padding: 0.78rem 1rem;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      background: var(--surface-alt);
+      font-weight: 600;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* Footer */
+    footer {
+      border-top: 1px solid var(--border);
+      background: var(--surface);
+      padding: 2rem 1.25rem;
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+    .footer-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+    }
+
+    @media (max-width: 640px) {
+      .nav-links a.hide-sm { display: none; }
+      .hero { padding: 3rem 1.1rem 2.75rem; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <a href="#" class="brand">
+        <span class="brand-badge">DriveDB</span>
+        <span>for GAS</span>
+      </a>
+      <nav class="nav-links">
+        <a href="#features" class="hide-sm">จุดเด่น</a>
+        <a href="#benchmark">Benchmark</a>
+        <a href="#quickstart">เริ่มใช้งาน</a>
+        <a href="#api">API</a>
+        <a href="https://github.com/allstartech999/drivedb-gas" target="_blank" rel="noopener">GitHub</a>
+        <button class="theme-btn" id="themeToggle" type="button">🌙 Dark</button>
+      </nav>
+    </div>
+  </header>
+
+  <section class="hero" style="margin-bottom:0">
+    <div class="hero-inner">
+      <div class="pill">v1.0.0 · Google Apps Script V8 · MIT-Ready</div>
+      <h1>ฐานข้อมูลแบบ Plug &amp; Play<br/>บน Google Drive สำหรับ Apps Script</h1>
+      <p>
+        เก็บข้อมูลและ Index ไว้บน Google Drive พร้อม <strong>Parallel Writes</strong> (<code>UrlFetchApp.fetchAll()</code>),
+        <strong>2-Layer Cache</strong> (L1 RAM + L2 Single-Key / Chunked CacheService),
+        <strong>4 Index Types</strong> และ <strong>Atomic Transaction</strong> ในไฟล์เดียว
+      </p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="#quickstart">เริ่มใช้งานใน 2 นาที</a>
+        <a class="btn btn-secondary" href="https://github.com/allstartech999/drivedb-gas/blob/main/dist/DriveDB.gs" target="_blank" rel="noopener">ดาวน์โหลด dist/DriveDB.gs</a>
+        <a class="btn btn-secondary" href="https://github.com/allstartech999/drivedb-gas" target="_blank" rel="noopener">ดูซอร์สโค้ดบน GitHub</a>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card">
+          <div class="stat-val">0–1 ms</div>
+          <div class="stat-label">L1 RAM Read (PK / Unique / Range)</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val">121 ms</div>
+          <div class="stat-label">Cold Execution L2 CacheService Read</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val">2.6×</div>
+          <div class="stat-label">เร็วขึ้นฝั่ง Write ด้วย Parallel PATCH</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-val">13 × 4</div>
+          <div class="stat-label">ผ่านชุดทดสอบ 13 กลุ่ม × 4 Drivers</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <main>
+    <section id="features">
+      <h2>จุดเด่น (Core Features)</h2>
+      <p class="sec-lead">ออกแบบมาเพื่อแก้ข้อจำกัดเรื่องความเร็วและโควต้าของ Google Apps Script &amp; Google Sheets โดยยังคงความง่ายระดับ Drop-In</p>
+      <div class="grid-3">
+        <div class="card">
+          <h3>Zero-Config &amp; Auto Driver</h3>
+          <p>เรียก <code>DriveDB.connect()</code> สร้างและจำโฟลเดอร์ฐานข้อมูลอัตโนมัติ เปิด Drive API v3 เพื่อใช้ความเร็วสูง หรือ fallback ไป <code>DriveApp</code> ได้ทันที</p>
+        </div>
+        <div class="card">
+          <h3>Parallel Writes (fetchAll)</h3>
+          <p>อัปเดต <code>shard</code> + <code>_idx_bundle.json</code> + <code>_meta.json</code> พร้อมกันในรอบเดียวผ่าน Drive REST API v3 ลดเวลา Write จาก ~4–5s เหลือ ~1.9s</p>
+        </div>
+        <div class="card">
+          <h3>2-Layer Cache + Fast Path</h3>
+          <p>L1 RAM zero-clone (0 ms) และ L2 CacheService แบบ single-key fast path (≤ 80 KB) พร้อม auto-chunking รองรับ UTF-8 / ภาษาไทยเต็มรูปแบบ</p>
+        </div>
+        <div class="card">
+          <h3>4 Index Types ในไฟล์เดียว</h3>
+          <p>รวม Primary Key, Unique, Inverted และ Range Index (พร้อม <code>orderBy</code> + <code>limit</code> pushdown) ไว้ใน <code>_idx_bundle.json</code></p>
+        </div>
+        <div class="card">
+          <h3>Atomic Transaction / Buffer</h3>
+          <p>รวม <code>insert</code> + <code>update</code> + <code>delete</code> ใน RAM แล้ว <code>.commit()</code> ครั้งเดียว หากมี error จะไม่เขียนทับ Drive และไม่แตะ Cache</p>
+        </div>
+        <div class="card">
+          <h3>Sheets Bridge &amp; Maintenance</h3>
+          <p>มี <code>importFromSheet()</code>, <code>exportToSheet()</code>, Soft Delete, <code>compact()</code>, <code>rebuildIndex()</code>, <code>healthCheck()</code> และ Schema Evolution ในตัว</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmark">
+      <h2>ผล Benchmark จริงบน GAS</h2>
+      <p class="sec-lead">วัดบนตาราง <code>students</code> จำนวน <strong>1,000 แถว</strong> (<code>drive_v3</code>, unique + 3 inverted + 1 range index) เปรียบเทียบก่อนและหลังเปิด Parallel <code>UrlFetchApp.fetchAll()</code></p>
+      <div class="bench-card">
+        <div class="bench-legend">
+          <span><span class="dot" style="background:var(--bar-old)"></span>Sequential Drive.Files.update</span>
+          <span><span class="dot" style="background:var(--bar-new)"></span>Parallel UrlFetchApp.fetchAll()</span>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">insertMany(1000)</span><span>3,920 ms → <strong>3,109 ms</strong> <span class="bench-diff">(-21%)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:77%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:61%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">update(1 row)</span><span>4,716 ms → <strong>2,566 ms</strong> <span class="bench-diff">(-46% · 1.8×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:93%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:51%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">updateMany(50 rows)</span><span>3,983 ms → <strong>1,866 ms</strong> <span class="bench-diff">(-53% · 2.1×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:79%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:37%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">delete(1 row)</span><span>5,066 ms → <strong>1,943 ms</strong> <span class="bench-diff">(-62% · 2.6×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:38%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">deleteMany(50 rows)</span><span>4,317 ms → <strong>1,933 ms</strong> <span class="bench-diff">(-55% · 2.2×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:85%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:38%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">compact()</span><span>4,914 ms → <strong>1,984 ms</strong> <span class="bench-diff">(-60% · 2.5×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:97%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:39%;background:var(--bar-new)"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta"><span class="bench-name">rebuildIndex()</span><span>3,055 ms → <strong>2,093 ms</strong> <span class="bench-diff">(-31% · 1.5×)</span></span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:60%;background:var(--bar-old)"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:41%;background:var(--bar-new)"></div></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="quickstart">
+      <h2>เริ่มใช้งาน (Quick Start)</h2>
+      <p class="sec-lead">วางไฟล์เดียวจบ: คัดลอก <code>dist/DriveDB.gs</code> ไปวางในโปรเจกต์ Google Apps Script ของคุณ แล้วเปิด Service <strong>Drive API (v3)</strong></p>
+
+      <div class="code-wrap">
+        <div class="code-head">
+          <span>Code.gs</span>
+          <button class="copy-btn" type="button" data-copy="qs">คัดลอก</button>
+        </div>
+        <pre id="code-qs"><code>// 1. เชื่อมต่อแบบ Zero-Config (สร้าง/จำโฟลเดอร์ DriveDB อัตโนมัติ)
+const db = DriveDB.connect();
+// หรือ: DriveDB.connect('SchoolDB') | DriveDB.connect(FOLDER_URL) | DriveDB.connectBesideSheet()
+
+// 2. กำหนดตาราง + Index (เรียกซ้ำได้เพื่อ Schema Evolution)
+db.defineTable('students', {
+  primaryKey: 'id',
+  autoId: 'seq',
+  unique: ['code'],
+  indexes: ['grade', 'room', 'status'],
+  rangeIndexes: ['score'],
+  shardSize: 1500,
+  required: ['name'],
+  defaults: { status: 'active' }
+});
+
+const students = db.table('students');
+
+// 3. เพิ่มข้อมูลแบบ Batch
+students.insertMany([
+  { code: '67001', name: 'สมชาย', grade: 'M1', room: '1', score: 85 },
+  { code: '67002', name: 'สมหญิง', grade: 'M1', room: '1', score: 92 },
+  { code: '67003', name: 'กิตติ', grade: 'M1', room: '2', score: 70 }
+]);
+
+// 4. ค้นหาด้วย Index &amp; Range Pushdown
+const s1 = students.findById('1');
+const s2 = students.findUnique('code', '67002');
+const top20 = students.where(
+  { score: { gte: 80 } },
+  { orderBy: 'score', order: 'desc', limit: 20, select: ['id', 'name', 'score'] }
+);
+
+// 5. Atomic Transaction (insert + update + delete เขียนลง Drive parallel รอบเดียว)
+students.transaction((tx) => {
+  tx.insert({ code: '67004', name: 'มานะ', grade: 'M2', room: '1', score: 88 })
+    .update('1', { score: 95 })
+    .delete('3');
+});</code></pre>
+      </div>
+    </section>
+
+    <section id="api">
+      <h2>สรุป API Reference</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Method</th>
+              <th>รายละเอียด</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td><code>DriveDB.connect(target?, opts?)</code></td><td>เชื่อม DB อัตโนมัติ (รองรับค่าว่าง, ชื่อโฟลเดอร์, Folder ID, Drive URL)</td></tr>
+            <tr><td><code>DriveDB.connectBesideSheet(name?, opts?)</code></td><td>สร้าง/เปิดโฟลเดอร์ DB วางคู่กับ Google Sheet ที่ผูกกับสคริปต์</td></tr>
+            <tr><td><code>DriveDB.openById(idOrUrl, opts?)</code></td><td>เปิด DB จาก Folder ID หรือ Drive URL โดยตรง</td></tr>
+            <tr><td><code>DriveDB.create(name, parentId?, opts?)</code></td><td>สร้างโฟลเดอร์ DB ใหม่</td></tr>
+            <tr><td><code>db.defineTable(name, schema)</code></td><td>สร้างตารางหรือ merge schema ใหม่พร้อม auto-rebuild index</td></tr>
+            <tr><td><code>table.insert(row)</code> / <code>insertMany(rows)</code></td><td>เพิ่มข้อมูล 1 แถว หรือหลายแถวในรอบเดียว</td></tr>
+            <tr><td><code>table.findById(id)</code> / <code>findUnique(field, val)</code></td><td>ค้นหา O(1) ผ่าน PK / Unique index</td></tr>
+            <tr><td><code>table.where(filter, opts?)</code></td><td>รองรับ <code>eq</code>, <code>ne</code>, <code>in</code>, <code>gt</code>, <code>gte</code>, <code>lt</code>, <code>lte</code>, <code>contains</code>, <code>startsWith</code>, <code>orderBy</code>, <code>order</code>, <code>offset</code>, <code>limit</code>, <code>select</code></td></tr>
+            <tr><td><code>table.update(id, patch, opts?)</code> / <code>updateMany(items, opts?)</code></td><td>แก้ไขข้อมูล รองรับ Optimistic Lock (<code>expectedVersion</code>)</td></tr>
+            <tr><td><code>table.upsert(row)</code></td><td>แก้ไขถ้ามี PK อยู่แล้ว หรือเพิ่มใหม่ถ้ายังไม่มี</td></tr>
+            <tr><td><code>table.delete(id)</code> / <code>deleteMany(ids)</code></td><td>Soft delete (tombstone) และอัปเดตทุก index</td></tr>
+            <tr><td><code>table.buffer()</code> / <code>table.transaction(fn)</code></td><td>รวมหลายคำสั่ง (insert/update/delete) แล้ว commit parallel รอบเดียวแบบ Atomic</td></tr>
+            <tr><td><code>table.compact()</code> / <code>rebuildIndex()</code> / <code>healthCheck()</code></td><td>บำรุงรักษา เคลียร์ tombstone และตรวจสอบความถูกต้องของ index</td></tr>
+            <tr><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code></td><td>นำเข้า/ส่งออกข้อมูลกับ Google Sheets โดยตรง</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="errors">
+      <h2>Error Codes มาตรฐาน</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Code</th><th>ความหมาย</th></tr>
+          </thead>
+          <tbody>
+            <tr><td><code>LOCK_TIMEOUT</code></td><td>รอ <code>LockService</code> นานเกิน <code>lockTimeoutMs</code></td></tr>
+            <tr><td><code>UNIQUE_VIOLATION</code></td><td>Primary Key หรือ Unique field ซ้ำ</td></tr>
+            <tr><td><code>NOT_FOUND</code></td><td>ไม่พบ record หรือ sheet</td></tr>
+            <tr><td><code>VALIDATION_ERROR</code></td><td>ขาด required field หรือรูปแบบ record ไม่ถูกต้อง</td></tr>
+            <tr><td><code>VERSION_CONFLICT</code></td><td><code>_v</code> ไม่ตรงกับ <code>expectedVersion</code></td></tr>
+            <tr><td><code>STORAGE_ERROR</code></td><td>ไม่สามารถเข้าถึง Google Drive หรือ SpreadsheetApp</td></tr>
+            <tr><td><code>INVALID_ARGUMENT</code></td><td>ส่ง parameter ไม่ถูกต้อง</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="footer-inner">
+      <span>DriveDB for Google Apps Script (v1.0.0)</span>
+      <span>
+        <a href="https://github.com/allstartech999/drivedb-gas" target="_blank" rel="noopener">GitHub</a> ·
+        <a href="https://github.com/allstartech999/drivedb-gas/blob/main/README.md" target="_blank" rel="noopener">README</a> ·
+        <a href="https://github.com/allstartech999/drivedb-gas/blob/main/dist/DriveDB.gs" target="_blank" rel="noopener">dist/DriveDB.gs</a>
+      </span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var btn = document.getElementById('themeToggle');
+      var saved = localStorage.getItem('drivedb-theme');
+      if (saved) document.documentElement.setAttribute('data-theme', saved);
+      function sync() {
+        var dark = document.documentElement.getAttribute('data-theme') === 'dark';
+        btn.textContent = dark ? '☀️ Light' : '🌙 Dark';
+      }
+      sync();
+      btn.addEventListener('click', function () {
+        var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        localStorage.setItem('drivedb-theme', next);
+        sync();
+      });
+
+      document.querySelectorAll('.copy-btn').forEach(function (el) {
+        el.addEventListener('click', function () {
+          var target = document.getElementById('code-' + el.getAttribute('data-copy'));
+          if (!target) return;
+          navigator.clipboard.writeText(target.innerText).then(function () {
+            var old = el.textContent;
+            el.textContent = 'คัดลอกแล้ว!';
+            setTimeout(function () { el.textContent = old; }, 1500);
+          });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

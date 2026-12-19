@@ -1,10 +1,250 @@
-# DriveDB (for Google Apps Script)
+# DriveDB for Google Apps Script
 
-ฐานข้อมูลแบบ **Plug & Play** สำหรับ **Google Apps Script (V8)** ล้วนๆ ที่เก็บข้อมูลและ Index ไว้บน **Google Drive** รองรับการใช้งานทั้งแบบ:
-- **Single-File Drop-In** (`dist/DriveDB.gs`) — วางไฟล์เดียวจบ
-- **GAS Library** (`src/`) — แชร์ `Script ID` ให้โปรเจกต์อื่นเอาไปใช้ทันที
+[![Engine](https://img.shields.io/badge/version-1.0.0-2563eb.svg)](./dist/DriveDB.gs)
+[![Runtime](https://img.shields.io/badge/GAS%20Runtime-V8-34a853.svg)](https://developers.google.com/apps-script)
+[![Docs](https://img.shields.io/badge/GitHub%20Pages-Live%20Docs-0ea5e9.svg)](https://allstartech999.github.io/drivedb-gas/)
+[![Tests](https://img.shields.io/badge/tests-13%20groups%20%C3%97%204%20drivers-16a34a.svg)](./test/run_tests.mjs)
 
-> **Zero-Config:** ถ้าเปิด Advanced Drive Service (`Drive v3`) ระบบจะใช้โหมดความเร็วสูงให้อัตโนมัติ แต่ถ้าไม่ได้เปิดจะ fallback ไปใช้ `DriveApp` โดยไม่ error
+ฐานข้อมูลแบบ **Plug & Play** สำหรับ **Google Apps Script (V8)** ที่เก็บข้อมูลและ Index ไว้บน **Google Drive** ใช้งานได้ทันทีทั้งแบบ **Single-File Drop-In** (`dist/DriveDB.gs`) และ **GAS Library** (`src/`)
+
+> **เอกสารออนไลน์ (GitHub Pages):** https://allstartech999.github.io/drivedb-gas/
+
+---
+
+## จุดเด่น (Features)
+
+* **Zero-Config Connection:** เรียก `DriveDB.connect()` สร้าง/จำโฟลเดอร์ฐานข้อมูลให้อัตโนมัติ หรือส่ง `folderId` / Drive URL / ชื่อโฟลเดอร์ก็ได้
+* **Auto Storage Driver:** ใช้ **Advanced Drive Service v3** อัตโนมัติเมื่อเปิดใช้งาน และ fallback กลับไปใช้ `DriveApp` แบบไร้รอยต่อเมื่อไม่ได้เปิด
+* **Parallel Writes (`UrlFetchApp.fetchAll()`):** เขียน `shard` + `bundle` + `meta` พร้อมกันในรอบเดียวผ่าน Drive REST API v3 ช่วยลดเวลา Write ลง **2.1× – 2.6×**
+* **2-Layer Cache (L1 RAM + L2 Chunked CacheService):**
+  * **Single-Key Fast Path:** ข้อมูล ≤ 80 KB เก็บใน key เดียว ลด RPC ของ CacheService ลงครึ่งหนึ่ง
+  * **Auto-Chunking:** ข้อมูล > 80 KB (รองรับภาษาไทย/UTF-8 เต็มรูปแบบ) ถูกหั่นอัตโนมัติไม่ให้เกินลิมิต 100 KB ของ GAS
+  * **Zero-Clone L1 Read:** อ่านภายใน execution เดียวกันได้เร็วระดับ **0–1 ms**
+* **4 Index Types (Bundled in `_idx_bundle.json`):** Primary Key (`O(1)`), Unique (`O(1)`), Inverted (`=`, `in`), และ Range Index (`gt`, `gte`, `lt`, `lte` + `orderBy`/`limit` pushdown)
+* **Atomic Transactions & Batch Buffer:** รวม `insert` + `update` + `delete` หลายคำสั่งไว้ใน RAM แล้ว `.commit()` ลง Drive รอบเดียว พร้อม rollback อัตโนมัติหากติด error
+* **Reliability:** รองรับ `LockService`, Optimistic Locking (`_v` / `expectedVersion`), Soft Delete (Tombstone), `compact()`, `rebuildIndex()`, `healthCheck()`, และ Schema Evolution
+* **Google Sheets Bridge:** `importFromSheet()` และ `exportToSheet()` ในตัว
+
+---
+
+## ผล Benchmark จริงบน Google Apps Script
+
+ทดสอบบนตาราง `students` จำนวน **1,000 แถว** (`drive_v3`, มี `unique: ['code']`, `indexes: ['grade','room','status']`, `rangeIndexes: ['score']`):
+
+### Write & L1 Read (`benchWrite()`)
+
+| คำสั่ง | Sequential Writes | Parallel `UrlFetchApp.fetchAll()` | ผลต่าง |
+| :--- | ---: | ---: | ---: |
+| `insertMany(1000)` | 3,920 ms | **3,109 ms** | **-21%** |
+| `update(1 row)` | 4,716 ms | **2,566 ms** | **-46% (1.8×)** |
+| `updateMany(50 rows)` | 3,983 ms | **1,866 ms** | **-53% (2.1×)** |
+| `delete(1 row)` | 5,066 ms | **1,943 ms** | **-62% (2.6×)** |
+| `deleteMany(50 rows)` | 4,317 ms | **1,933 ms** | **-55% (2.2×)** |
+| `compact()` | 4,914 ms | **1,984 ms** | **-60% (2.5×)** |
+| `rebuildIndex()` | 3,055 ms | **2,093 ms** | **-31% (1.5×)** |
+| `findById` (L1 warm) | 0 ms | **0 ms** | — |
+| `findUnique` (L1 warm) | 0 ms | **0 ms** | — |
+| `where` compound index (L1 warm) | 0 ms | **1 ms** | — |
+| `where` range + sort + limit (L1 warm) | 0 ms | **1 ms** | — |
+
+### Cold Execution L2 CacheService (`benchReadL2()`)
+
+| คำสั่ง | เวลา |
+| :--- | ---: |
+| `findById("1")` (New exec → L2 CacheService) | **121 ms** |
+| `findById("1")` (Same exec → L1 warm) | **0 ms** |
+| `where(score >= 80, order desc, limit 20)` (L2/warm) | **3 ms** |
+| `where(score >= 80, order desc, limit 20)` (L1 warm) | **0 ms** |
+
+---
+
+## สถาปัตยกรรม (Architecture)
+
+```mermaid
+flowchart LR
+  App["GAS Web App / Trigger"] --> API["DriveDB API / Table"]
+  API --> L1["L1 RAM Cache (0 ms)"]
+  L1 -->|miss| L2["L2 CacheService (Single-Key / Chunked <= 80 KB)"]
+  L2 -->|miss| Drive["Google Drive (manifest, _meta, _idx_bundle, shard_N)"]
+  API -->|"flushWriteBatch_()"| Parallel["UrlFetchApp.fetchAll() -> Drive REST v3 PATCH"]
+  Parallel --> Drive
+```
+
+โครงสร้างโฟลเดอร์บน Google Drive:
+
+```text
+DriveDB/
+├── manifest.json              # dbId, version, รายชื่อตารางและ schema
+└── tables/
+    └── students/
+        ├── _meta.json         # rowCount, tombstones, version, shard/index maps
+        ├── _idx_bundle.json   # รวม PK + Unique + Inverted + Range index ไว้ไฟล์เดียว
+        └── shard_1.json       # ข้อมูลแถว wrapped เป็น { "_s": 1, "rows": [...] }
+```
+
+---
+
+## การติดตั้ง (Installation)
+
+### วิธีที่ 1: Single-File Drop-In (แนะนำสำหรับโปรเจกต์เดียว)
+1. คัดลอกโค้ดทั้งหมดจาก [`dist/DriveDB.gs`](./dist/DriveDB.gs)
+2. ใน Google Apps Script Editor กด **`+`** → **Script** → ตั้งชื่อ `DriveDB` → วางโค้ด
+3. *(แนะนำอย่างยิ่ง)* เปิด **Services** → **Drive API (`v3`)** เพื่อใช้โหมดความเร็วสูงและ Parallel Write
+4. เรียกใช้ `DriveDB.connect()` ได้ทันที
+
+### วิธีที่ 2: Deploy เป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
+1. นำไฟล์ทั้งหมดใน [`src/`](./src/) ไปใส่ในโปรเจกต์ GAS (หรือใช้ `clasp push`)
+2. กด **Deploy → New deployment → Versioned library**
+3. ตั้งสิทธิ์แชร์โปรเจกต์ให้ผู้ใช้งานอื่นเข้าถึงได้
+4. ในโปรเจกต์ปลายทาง กด **`+` ที่ Libraries** → วาง `Script ID` → ตั้งชื่อ `DriveDB`
+
+### วิธีที่ 3: ใช้กับ `clasp`
+```bash
+git clone https://github.com/allstartech999/drivedb-gas.git
+cd drivedb-gas
+node build.mjs
+node test/run_tests.mjs
+```
+
+---
+
+## การเชื่อมต่อฐานข้อมูล (Connection)
+
+```javascript
+// 1. Zero-Config: หา/สร้างโฟลเดอร์ "DriveDB" และจำ ID ใน Script Properties
+const db = DriveDB.connect();
+
+// 2. ส่งชื่อโฟลเดอร์ / Folder ID / Google Drive URL ได้หมด
+const db2 = DriveDB.connect('SchoolDB');
+const db3 = DriveDB.connect('https://drive.google.com/drive/folders/YOUR_FOLDER_ID');
+const db4 = DriveDB.openById('YOUR_FOLDER_ID', { cache: true, lockTimeoutMs: 15000 });
+
+// 3. สร้างโฟลเดอร์ใหม่ (เลือก parentFolderId ได้)
+const db5 = DriveDB.create('MyAppDB', 'PARENT_FOLDER_ID');
+
+// 4. สำหรับสคริปต์ที่ผูกกับ Google Sheet: สร้างโฟลเดอร์ DB วางคู่กับไฟล์ Sheet เลย
+const db6 = DriveDB.connectBesideSheet();
+```
+
+### Options ที่รองรับ
+| Option | Default | คำอธิบาย |
+| :--- | :--- | :--- |
+| `cache` | `true` | เปิด/ปิด L1 + L2 CacheService |
+| `lockTimeoutMs` | `15000` | เวลารอ `LockService` ก่อนโยน `LOCK_TIMEOUT` |
+| `byName` | `false` | บังคับให้ `connect(str, { byName: true })` ค้นหาตามชื่อโฟลเดอร์ |
+| `parentFolderId` | `null` | โฟลเดอร์แม่สำหรับ `connect()` / `connectByName()` / `create()` |
+
+---
+
+## Schema & CRUD API
+
+### กำหนดตาราง (`defineTable`)
+```javascript
+db.defineTable('students', {
+  primaryKey: 'id',                  // default: 'id'
+  autoId: 'seq',                     // 'uuid' (default) | 'seq'
+  unique: ['code'],                  // ห้ามซ้ำ + O(1) findUnique()
+  indexes: ['grade', 'room', 'status'], // inverted index สำหรับ = และ in
+  rangeIndexes: ['score'],           // sorted binary search + orderBy/limit pushdown
+  shardSize: 1500,                   // จำนวนแถวต่อไฟล์ shard
+  timestamps: true,                  // auto _createdAt / _updatedAt
+  required: ['name'],                // ตรวจบังคับกรอก
+  defaults: { status: 'active' }     // ค่าเริ่มต้นเมื่อ insert
+});
+
+const students = db.table('students');
+```
+
+> เรียก `defineTable()` ซ้ำเพื่อเพิ่ม index ใหม่ได้ (**Schema Evolution**) ระบบจะ merge schema และเรียก `rebuildIndex()` ให้อัตโนมัติโดยข้อมูลเดิมไม่หาย
+
+### Insert / Read / Update / Delete
+```javascript
+// Insert
+const row = students.insert({ code: '67001', name: 'สมชาย', grade: 'M1', room: '1', score: 85 });
+students.insertMany([
+  { code: '67002', name: 'สมหญิง', grade: 'M1', room: '1', score: 92 },
+  { code: '67003', name: 'กิตติ', grade: 'M1', room: '2', score: 70 }
+]);
+
+// Read
+const byId = students.findById('1');
+const byCode = students.findUnique('code', '67002');
+const one = students.findOne({ grade: 'M1', room: '1' });
+const total = students.count();                       // O(1) จาก _meta.json
+const filteredCount = students.count({ grade: 'M1' });
+
+// Query (รองรับ eq, ne, in, gt, gte, lt, lte, contains, startsWith)
+const top20 = students.where(
+  { score: { gte: 80 } },
+  { orderBy: 'score', order: 'desc', offset: 0, limit: 20, select: ['id', 'name', 'score'] }
+);
+
+// Update (รองรับ Optimistic Locking)
+students.update('1', { room: '2', score: 95 }, { expectedVersion: byId._v });
+students.updateMany([
+  { id: '2', patch: { score: 99 } },
+  { id: '3', patch: { room: '3' } }
+]);
+students.upsert({ id: '4', code: '67004', name: 'มานะ', grade: 'M2', score: 78 });
+
+// Delete (Soft Delete / Tombstone)
+students.delete('4');
+students.deleteMany(['2', '3']);
+```
+
+### Atomic Transaction & Batch Buffer (แนะนำสำหรับงานเขียนหลายรายการ)
+```javascript
+// แบบ callback (auto-commit และเขียนลง Drive parallel เพียง 1 รอบ)
+const res = students.transaction((tx) => {
+  tx.insert({ code: '67010', name: 'สมศักดิ์', grade: 'M1', score: 85 })
+    .update('1', { score: 98 })
+    .delete('3');
+});
+
+// หรือควบคุมเองด้วย buffer()
+const tx = students.buffer();
+tx.insert(rowA).insertMany([rowB, rowC]).update('1', { room: '4' }).delete('5');
+console.log(tx.size()); // 5
+tx.commit();
+```
+
+### Maintenance & Google Sheets Bridge
+```javascript
+students.healthCheck();     // ตรวจสอบความสอดคล้องของ PK index กับ rowCount
+students.compact();         // ล้าง tombstone ที่ถูกลบแล้ว และจัดเรียง shard ใหม่
+students.rebuildIndex();    // สร้าง _idx_bundle.json ใหม่จากทุก shard
+
+db.importFromSheet('students', 'SPREADSHEET_ID', 'Sheet1', { batchSize: 500 });
+db.exportToSheet('students', 'SPREADSHEET_ID', 'Exported', { status: 'active' });
+db.clearCache();            // ล้าง L1 RAM cache ใน execution ปัจจุบัน
+db.info();                  // ข้อมูล engineVersion, dbId, folderId, driver, tables
+```
+
+---
+
+## แนวทางใช้งานให้เร็วที่สุด (Best Practices)
+
+1. **เปิด Advanced Drive Service v3 เสมอ** เพื่อปลดล็อกทั้ง `Drive.Files` และ Parallel `UrlFetchApp.fetchAll()`
+2. **ใช้ Batch / Transaction แทนลูปทีละแถว:** `insertMany()`, `updateMany()`, `deleteMany()`, หรือ `transaction()` จะใช้เวลาเพียง **~1.9 วินาที** ต่อรอบ แทนที่จะเป็น `N × ~2s`
+3. **ประกาศ `rangeIndexes`** สำหรับฟิลด์ที่ใช้ `orderBy` + `limit` คู่กับ `gt/gte/lt/lte` เพื่อใช้งาน pushdown
+4. **ตั้ง `shardSize` ให้เหมาะกับขนาดข้อมูล** (default `1500` แถว/ไฟล์) เพื่อให้อยู่ในโควต้า L2 CacheService ได้ดี
+5. **รัน `compact()` เป็นระยะ** (เช่น สัปดาห์ละครั้งผ่าน Time-driven trigger) หากมีการลบข้อมูลบ่อย
+
+---
+
+## Error Codes มาตรฐาน
+
+เข้าถึงได้ผ่าน `DriveDB.ERROR_CODES` หรือ `DriveDB.getErrorCodes()`:
+
+| Code | ความหมาย |
+| :--- | :--- |
+| `LOCK_TIMEOUT` | รอ `LockService` นานเกิน `lockTimeoutMs` |
+| `UNIQUE_VIOLATION` | Primary Key หรือ Unique field ซ้ำ |
+| `NOT_FOUND` | ไม่พบ record / sheet |
+| `VALIDATION_ERROR` | ขาด required field หรือรูปแบบ record ไม่ถูกต้อง |
+| `VERSION_CONFLICT` | `_v` ไม่ตรงกับ `expectedVersion` (Optimistic Lock) |
+| `STORAGE_ERROR` | เกิดข้อผิดพลาดในการเข้าถึง Google Drive / SpreadsheetApp |
+| `INVALID_ARGUMENT` | ส่ง parameter ไม่ถูกต้อง |
 
 ---
 
@@ -13,117 +253,28 @@
 ```text
 drivedb-gas/
 ├── src/
-│   ├── appsscript.json       # เปิด Drive API v3 (optional แต่แนะนำ)
-│   ├── Constants.gs          # Config, Error Codes, Helpers
-│   ├── StorageAdapter.gs     # Auto-fallback Drive v3 / DriveApp
-│   ├── CacheLayer.gs         # L1 RAM + L2 Chunked CacheService (<= 80 KB/chunk)
-│   ├── IndexEngine.gs        # PK / Unique / Inverted / Range Index
-│   ├── Table.gs              # CRUD, Sharding, Lock, Tombstone, Compact, Repair
+│   ├── appsscript.json       # เปิด Drive API v3
+│   ├── Constants.gs          # Config, Error Codes, pure JS byteLength & clone helpers
+│   ├── StorageAdapter.gs     # Drive v3 / DriveApp + UrlFetchApp.fetchAll() parallel write
+│   ├── CacheLayer.gs         # L1 RAM + L2 Single-Key / Chunked CacheService
+│   ├── IndexEngine.gs        # PK / Unique / Inverted / Range Index + pushdown
+│   ├── Table.gs              # CRUD, Sharding, Transaction/Buffer, Compact, Rebuild
 │   ├── SheetBridge.gs        # importFromSheet / exportToSheet
-│   ├── DriveDB.gs            # Public Factory API (สำหรับ GAS Library)
-│   └── Test.gs               # Smoke test สำหรับรันใน GAS Editor
+│   ├── DriveDB.gs            # Public Factory API (connect / openById / create)
+│   ├── Benchmark.gs          # benchWrite() / benchReadL2() / benchSingleInsert()
+│   └── Test.gs               # Smoke test ใน GAS Editor
 ├── dist/
-│   └── DriveDB.gs            # ไฟล์เดียวพร้อม copy-paste ใช้งานทันที
+│   └── DriveDB.gs            # Single-file drop-in bundle
+├── docs/
+│   └── index.html            # GitHub Pages documentation site
 ├── test/
-│   └── run_tests.mjs         # Unit tests (Node.js mock GAS)
+│   └── run_tests.mjs         # Unit tests (13 groups × 4 driver configs)
 └── build.mjs                 # สคริปต์รวม src/*.gs -> dist/DriveDB.gs
 ```
 
----
-
-## วิธีติดตั้ง
-
-### วิธีที่ 1: Single-File Drop-In (เร็วที่สุด)
-1. Copy เนื้อหาจาก [dist/DriveDB.gs](./dist/DriveDB.gs)
-2. ในโปรเจกต์ GAS ของคุณ กด `+` → **Script** → ตั้งชื่อ `DriveDB` → วางโค้ดลงไป
-3. *(แนะนำ)* เพิ่ม **Services** → **Drive API** (`v3`) เพื่อความเร็วสูงสุด
-4. เรียกใช้ `DriveDB.connect()` ได้ทันที!
-
-### วิธีที่ 2: Deploy เป็น GAS Library (แชร์ให้คนอื่น)
-1. สร้างโปรเจกต์ GAS ใหม่ แล้ววางไฟล์ทั้งหมดจาก `src/` (หรือใช้ `clasp push` จากโฟลเดอร์ `src/`)
-2. กด **Deploy → New deployment → Versioned library** (หรือสร้าง Version)
-3. ตั้ง Share โปรเจกต์เป็น *Anyone with the link can view* (หรือภายในองค์กร)
-4. คนอื่นแค่กด **`+` ที่ Libraries** → วาง `Script ID` → ตั้งชื่อ `DriveDB` → เรียกใช้ `DriveDB.connect()` ได้เลย
-
----
-
-## ตัวอย่างการใช้งาน
-
-```javascript
-// 1. เชื่อมต่อแบบ Zero-Config (สร้าง/จำโฟลเดอร์ DriveDB อัตโนมัติ)
-const db = DriveDB.connect();
-
-// หรือระบุชื่อ / Folder ID เอง
-// const db = DriveDB.create('SchoolDB');
-// const db = DriveDB.openById('YOUR_FOLDER_ID');
-
-// 2. กำหนดตาราง + Index (ทำซ้ำได้, เพิ่ม index ใหม่จะ auto-rebuild ให้)
-db.defineTable('students', {
-  primaryKey: 'id',
-  autoId: 'seq',               // 'uuid' | 'seq'
-  unique: ['code'],            // ห้ามซ้ำ + ค้นหา O(1)
-  indexes: ['grade', 'room', 'status'],
-  rangeIndexes: ['score'],     // รองรับ gt/gte/lt/lte แบบ binary search
-  shardSize: 1500,             // records ต่อไฟล์
-  required: ['name'],
-  defaults: { status: 'active' }
-});
-
-const students = db.table('students');
-
-// 3. เพิ่มข้อมูล (รองรับทั้งทีละแถวและ batch)
-students.insert({ code: '67001', name: 'สมชาย', grade: 'M1', room: '1', score: 85 });
-students.insertMany([
-  { code: '67002', name: 'สมหญิง', grade: 'M1', room: '1', score: 92 },
-  { code: '67003', name: 'กิตติ', grade: 'M1', room: '2', score: 70 }
-]);
-
-// 4. ค้นหา
-const s1 = students.findById('1');
-const s2 = students.findUnique('code', '67002');
-const list = students.where(
-  { grade: 'M1', score: { gte: 80 } },
-  { orderBy: 'score', order: 'desc', limit: 20, select: ['id', 'name', 'score'] }
-);
-
-// Operators ที่รองรับใน where():
-// eq, ne, in, gt, gte, lt, lte, contains, startsWith
-
-// 5. แก้ไข (รองรับ Optimistic Locking ด้วย expectedVersion)
-students.update('1', { room: '2', score: 95 }, { expectedVersion: s1._v });
-students.upsert({ id: '4', code: '67004', name: 'มานะ', grade: 'M2', room: '1', score: 78 });
-
-// 6. ลบ (Soft delete / Tombstone)
-students.delete('4');
-
-// 7. บำรุงรักษา & ตรวจสอบสุขภาพ
-students.healthCheck();
-students.compact();            // เคลียร์ข้อมูลที่ลบแล้ว + จัด shard ใหม่
-students.rebuildIndex();       // สร้าง index ใหม่จาก shards
-
-// 8. Import / Export กับ Google Sheets
-db.importFromSheet('students', 'SPREADSHEET_ID', 'Sheet1');
-db.exportToSheet('students', 'SPREADSHEET_ID', 'Exported', { status: 'active' });
-```
-
----
-
-## Build & Test (สำหรับผู้พัฒนา)
+## Build & Test
 
 ```bash
 node build.mjs            # รวม src/*.gs -> dist/DriveDB.gs
-node test/run_tests.mjs   # รันชุดทดสอบจำลองทั้ง DriveApp และ Drive v3
+node test/run_tests.mjs   # ทดสอบทั้ง DriveApp, Drive v3, array fallback, และ parallel fetchAll
 ```
-
----
-
-## Error Codes มาตรฐาน
-
-| Code | ความหมาย |
-| :--- | :--- |
-| `LOCK_TIMEOUT` | รอ `LockService` นานเกินกำหนด |
-| `UNIQUE_VIOLATION` | Primary Key หรือ Unique field ซ้ำ |
-| `NOT_FOUND` | ไม่พบ record / sheet |
-| `VALIDATION_ERROR` | ขาด required field หรือรูปแบบ record ไม่ถูกต้อง |
-| `VERSION_CONFLICT` | `_v` ไม่ตรงกับค่าปัจจุบัน (optimistic lock) |
-| `INVALID_ARGUMENT` | ส่ง parameter ไม่ถูกต้อง |
