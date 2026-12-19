@@ -91,8 +91,24 @@ function benchWrite(rowCount) {
     return table.update(midId, { score: 99 });
   }).ms;
 
+  summary.timingsMs.updateMany50 = benchTime_('updateMany(50 rows)', function () {
+    var batch = [];
+    for (var u = 1; u <= 50; u++) {
+      batch.push({ id: String(u), patch: { score: 88 } });
+    }
+    return table.updateMany(batch);
+  }).ms;
+
   summary.timingsMs.delete1 = benchTime_('delete(1 row)', function () {
     return table.delete(String(N));
+  }).ms;
+
+  summary.timingsMs.deleteMany50 = benchTime_('deleteMany(50 rows)', function () {
+    var ids = [];
+    for (var d = N - 50; d < N; d++) {
+      ids.push(String(d));
+    }
+    return table.deleteMany(ids);
   }).ms;
 
   summary.timingsMs.compact = benchTime_('compact()', function () {

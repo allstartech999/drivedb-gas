@@ -308,7 +308,23 @@ function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false) {
   const chunkKeys = [...cacheMap.keys()].filter((k) => k.includes('notes') && k.includes(':s1:'));
   assert.ok(chunkKeys.length >= 4, `Expected chunked cache entries, got ${chunkKeys.length}`);
 
-  console.log(`PASS [${driverLabel}] - all 11 test groups passed! (cache keys: ${cacheMap.size})`);
+  // 12. Batch updateMany & deleteMany
+  const updatedBatch = students.updateMany([
+    { id: '2', patch: { score: 99 } },
+    { id: '3', patch: { score: 77, room: '3' } }
+  ]);
+  assert.equal(updatedBatch.length, 2);
+  assert.equal(students.findById('2').score, 99);
+  assert.equal(students.findById('3').room, '3');
+
+  const delBatch = students.deleteMany(['2', '3', '999']);
+  assert.equal(delBatch.deleted, 2);
+  assert.deepEqual(Array.from(delBatch.notFound), ['999']);
+  assert.equal(students.findById('2'), null);
+  assert.equal(students.findById('3'), null);
+  assert.equal(students.healthCheck().ok, true);
+
+  console.log(`PASS [${driverLabel}] - all 12 test groups passed! (cache keys: ${cacheMap.size})`);
 }
 
 runSuite('DriveApp fallback', false);
