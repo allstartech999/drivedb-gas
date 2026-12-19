@@ -132,7 +132,10 @@ var DriveDB = (function () {
   var DriveDBInternal_ = DriveDBInternal_ || {};
 
   DriveDBInternal_.Storage = (function () {
+    var driveV3Disabled_ = false;
+
     function hasDriveV3_() {
+      if (driveV3Disabled_) return false;
       return (
         typeof Drive !== 'undefined' &&
         Drive &&
@@ -143,17 +146,35 @@ var DriveDB = (function () {
       );
     }
 
+    function isDriveV3DisabledError_(err) {
+      if (!err) return false;
+      var msg = err.message ? String(err.message) : String(err);
+      return (
+        msg.indexOf('has not been enabled') !== -1 ||
+        msg.indexOf('has not been used in project') !== -1 ||
+        msg.indexOf('accessNotConfigured') !== -1
+      );
+    }
+
     function createFolder(name, parentFolderId) {
       if (hasDriveV3_()) {
-        var meta = {
-          name: name,
-          mimeType: 'application/vnd.google-apps.folder'
-        };
-        if (parentFolderId) {
-          meta.parents = [parentFolderId];
+        try {
+          var meta = {
+            name: name,
+            mimeType: 'application/vnd.google-apps.folder'
+          };
+          if (parentFolderId) {
+            meta.parents = [parentFolderId];
+          }
+          var res = Drive.Files.create(meta, null, { fields: 'id,name' });
+          return { id: res.id, name: res.name };
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
         }
-        var res = Drive.Files.create(meta, null, { fields: 'id,name' });
-        return { id: res.id, name: res.name };
       }
       var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
       var folder = parent.createFolder(name);
@@ -163,22 +184,30 @@ var DriveDB = (function () {
     function findFolderByName(name, parentFolderId) {
       var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
       if (hasDriveV3_()) {
-        var q =
-          "name = '" +
-          escaped +
-          "' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
-        if (parentFolderId) {
-          q += " and '" + parentFolderId + "' in parents";
+        try {
+          var q =
+            "name = '" +
+            escaped +
+            "' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+          if (parentFolderId) {
+            q += " and '" + parentFolderId + "' in parents";
+          }
+          var res = Drive.Files.list({
+            q: q,
+            pageSize: 5,
+            fields: 'files(id,name)'
+          });
+          if (res && res.files && res.files.length > 0) {
+            return { id: res.files[0].id, name: res.files[0].name };
+          }
+          return null;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
         }
-        var res = Drive.Files.list({
-          q: q,
-          pageSize: 5,
-          fields: 'files(id,name)'
-        });
-        if (res && res.files && res.files.length > 0) {
-          return { id: res.files[0].id, name: res.files[0].name };
-        }
-        return null;
       }
       var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
       var it = parent.getFoldersByName(name);
@@ -192,19 +221,27 @@ var DriveDB = (function () {
     function findFileByName(name, parentFolderId) {
       var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
       if (hasDriveV3_()) {
-        var q = "name = '" + escaped + "' and trashed = false";
-        if (parentFolderId) {
-          q += " and '" + parentFolderId + "' in parents";
+        try {
+          var q = "name = '" + escaped + "' and trashed = false";
+          if (parentFolderId) {
+            q += " and '" + parentFolderId + "' in parents";
+          }
+          var res = Drive.Files.list({
+            q: q,
+            pageSize: 5,
+            fields: 'files(id,name)'
+          });
+          if (res && res.files && res.files.length > 0) {
+            return { id: res.files[0].id, name: res.files[0].name };
+          }
+          return null;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
         }
-        var res = Drive.Files.list({
-          q: q,
-          pageSize: 5,
-          fields: 'files(id,name)'
-        });
-        if (res && res.files && res.files.length > 0) {
-          return { id: res.files[0].id, name: res.files[0].name };
-        }
-        return null;
       }
       var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
       var it = parent.getFilesByName(name);
@@ -218,13 +255,21 @@ var DriveDB = (function () {
     function createJsonFile(name, parentFolderId, data, serializedText) {
       var text = typeof serializedText === 'string' ? serializedText : JSON.stringify(data);
       if (hasDriveV3_()) {
-        var blob = Utilities.newBlob(text, 'application/json', name);
-        var meta = { name: name, mimeType: 'application/json' };
-        if (parentFolderId) {
-          meta.parents = [parentFolderId];
+        try {
+          var blob = Utilities.newBlob(text, 'application/json', name);
+          var meta = { name: name, mimeType: 'application/json' };
+          if (parentFolderId) {
+            meta.parents = [parentFolderId];
+          }
+          var created = Drive.Files.create(meta, blob, { fields: 'id,name' });
+          return { id: created.id, name: created.name };
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
         }
-        var created = Drive.Files.create(meta, blob, { fields: 'id,name' });
-        return { id: created.id, name: created.name };
       }
       var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
       var file = parent.createFile(name, text, MimeType.PLAIN_TEXT);
@@ -246,11 +291,15 @@ var DriveDB = (function () {
             return DriveDBInternal_.clone(content);
           }
         } catch (err) {
-          // GAS Advanced Drive v3 throws HttpResponseException with Response Code: 200
-          // when alt=media returns a top-level JSON array (e.g. shards, range indexes).
-          var msg = err && err.message ? String(err.message) : '';
-          if (msg.indexOf('Response Code: 200') === -1) {
-            throw err;
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            // GAS Advanced Drive v3 throws HttpResponseException with Response Code: 200
+            // when alt=media returns a top-level JSON array (e.g. shards, range indexes).
+            var msg = err && err.message ? String(err.message) : '';
+            if (msg.indexOf('Response Code: 200') === -1) {
+              throw err;
+            }
           }
         }
         return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
@@ -262,9 +311,17 @@ var DriveDB = (function () {
     function writeJsonFile(fileId, data, serializedText) {
       var text = typeof serializedText === 'string' ? serializedText : JSON.stringify(data);
       if (hasDriveV3_()) {
-        var blob = Utilities.newBlob(text, 'application/json');
-        Drive.Files.update({}, fileId, blob, { fields: 'id' });
-        return;
+        try {
+          var blob = Utilities.newBlob(text, 'application/json');
+          Drive.Files.update({}, fileId, blob, { fields: 'id' });
+          return;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
+        }
       }
       DriveApp.getFileById(fileId).setContent(text);
     }
@@ -336,19 +393,35 @@ var DriveDB = (function () {
 
     function trashFile(fileId) {
       if (hasDriveV3_()) {
-        Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
-        return;
+        try {
+          Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
+          return;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
+        }
       }
       DriveApp.getFileById(fileId).setTrashed(true);
     }
 
     function getFileParentId(fileId) {
       if (hasDriveV3_()) {
-        var res = Drive.Files.get(fileId, { fields: 'parents' });
-        if (res && res.parents && res.parents.length > 0) {
-          return res.parents[0];
+        try {
+          var res = Drive.Files.get(fileId, { fields: 'parents' });
+          if (res && res.parents && res.parents.length > 0) {
+            return res.parents[0];
+          }
+          return null;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
         }
-        return null;
       }
       var file = DriveApp.getFileById(fileId);
       var parents = file.getParents();

@@ -580,3 +580,116 @@ runSuite('DriveApp fallback', false);
 runSuite('Drive API v3', true);
 runSuite('Drive API v3 (GAS array Response Code 200 fallback)', true, true);
 runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
+
+// 16. Library mode: Drive API enabled in Library, NOT enabled in caller's project -> seamless DriveApp fallback
+{
+  const { DriveDB, files, folders, setActiveSpreadsheet } = createMockEnv({ enableDriveV3: true });
+  // Simulate Drive.Files.* throwing GAS "has not been enabled" exception (caller didn't enable Drive API service)
+  const disabledErr = () => {
+    throw new Error(
+      'Exception: Service Google Drive API has not been enabled for your Apps Script-managed Cloud Platform project. If you recently turned on this advanced Google service, wait a few minutes for the action to propagate to our systems and retry.'
+    );
+  };
+  const { Drive: _unused } = {};
+  const ctxEnv = {
+    console,
+    Date,
+    JSON,
+    Math,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Error,
+    RegExp,
+    parseInt,
+    MimeType: { PLAIN_TEXT: 'text/plain' },
+    Utilities: {
+      newBlob: (str) => ({ getDataAsString: () => String(str), getBytes: () => Buffer.from(String(str), 'utf8') }),
+      getUuid: () => 'uuid-fallback-' + Math.random().toString(16).slice(2, 10)
+    },
+    Drive: {
+      Files: {
+        get: disabledErr,
+        list: disabledErr,
+        create: disabledErr,
+        update: disabledErr
+      }
+    },
+    DriveApp: {
+      getRootFolder: () => ({
+        createFolder: (name) => {
+          const id = 'fb_fld_' + Math.random().toString(16).slice(2, 8);
+          folders.set(id, { id, name, parentId: 'ROOT', trashed: false });
+          return makeSimpleFolder(id);
+        },
+        getFoldersByName: () => ({ hasNext: () => false }),
+        getFilesByName: () => ({ hasNext: () => false })
+      }),
+      getFolderById: (id) => makeSimpleFolder(id),
+      getFileById: (id) => makeSimpleFile(id)
+    },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ({ getId: () => 'CALLER_SHEET', getName: () => 'CallerSheet' })
+    }
+  };
+  function makeSimpleFolder(id) {
+    return {
+      getId: () => id,
+      getName: () => folders.get(id).name,
+      createFolder: (name) => {
+        const nid = 'fb_fld_' + Math.random().toString(16).slice(2, 8);
+        folders.set(nid, { id: nid, name, parentId: id, trashed: false });
+        return makeSimpleFolder(nid);
+      },
+      getFoldersByName: (name) => {
+        const list = [...folders.values()].filter((f) => f.parentId === id && f.name === name && !f.trashed);
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => makeSimpleFolder(list[i++].id) };
+      },
+      createFile: (name, content) => {
+        const nid = 'fb_fil_' + Math.random().toString(16).slice(2, 8);
+        files.set(nid, { id: nid, name, parentId: id, content: String(content), trashed: false });
+        return makeSimpleFile(nid);
+      },
+      getFilesByName: (name) => {
+        const list = [...files.values()].filter((f) => f.parentId === id && f.name === name && !f.trashed);
+        let i = 0;
+        return { hasNext: () => i < list.length, next: () => makeSimpleFile(list[i++].id) };
+      }
+    };
+  }
+  function makeSimpleFile(id) {
+    return {
+      getId: () => id,
+      getName: () => files.get(id).name,
+      getParents: () => {
+        const pid = files.get(id).parentId;
+        let done = !pid;
+        return { hasNext: () => !done, next: () => ((done = true), makeSimpleFolder(pid)) };
+      },
+      getBlob: () => ({ getDataAsString: () => files.get(id).content }),
+      setContent: (txt) => {
+        files.get(id).content = String(txt);
+      },
+      setTrashed: (flag) => {
+        files.get(id).trashed = Boolean(flag);
+      }
+    };
+  }
+  folders.set('CALLER_PARENT', { id: 'CALLER_PARENT', name: 'Caller Folder', parentId: 'ROOT', trashed: false });
+  files.set('CALLER_SHEET', { id: 'CALLER_SHEET', name: 'CallerSheet', parentId: 'CALLER_PARENT', content: '', trashed: false });
+  vm.createContext(ctxEnv);
+  vm.runInContext(bundleCode, ctxEnv);
+  const fbDb = ctxEnv.DriveDB.connect();
+  assert.equal(folders.get(fbDb.folderId).parentId, 'CALLER_PARENT');
+  assert.equal(folders.get(fbDb.folderId).name, 'CallerSheet - DB');
+  assert.equal(fbDb.driver, 'drive_app');
+  const tbl = fbDb.defineTable('students', { autoId: 'seq' });
+  const row = tbl.insert({ name: 'ทดสอบ fallback' });
+  assert.equal(tbl.findById(row.id).name, 'ทดสอบ fallback');
+  assert.equal(typeof DriveDB.version(), 'string');
+  setActiveSpreadsheet(null);
+  console.log('PASS [Library caller without Drive API service -> DriveApp fallback] - passed!');
+}
