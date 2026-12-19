@@ -133,6 +133,8 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
           for (var i = 0; i < chunks.length; i++) {
             map[fullKey + ':' + i] = chunks[i];
           }
+          // Remove any previous single-key entry so chunked data is never shadowed
+          cache.removeAll([fullKey]);
           cache.putAll(map, ttl);
         }
       } catch (e) {
@@ -180,12 +182,93 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     delete ram[makeKey_(key)];
   }
 
+  function hasRam(key) {
+    if (!isEnabled) return false;
+    return Object.prototype.hasOwnProperty.call(ram, makeKey_(key));
+  }
+
+  /**
+   * Batch-load multiple keys from L2 CacheService into L1 RAM in 1 round-trip
+   * (plus at most 1 extra round-trip if any key is chunked > 80 KB).
+   * @param {string[]} keys
+   */
+  function prefetch(keys) {
+    if (!isEnabled || !keys || keys.length === 0) return;
+    var cache = getScriptCache_();
+    if (!cache) return;
+    var missing = [];
+    var probeKeys = [];
+    var seen = {};
+    for (var i = 0; i < keys.length; i++) {
+      var fullKey = makeKey_(keys[i]);
+      if (seen[fullKey] || Object.prototype.hasOwnProperty.call(ram, fullKey)) continue;
+      seen[fullKey] = true;
+      missing.push(fullKey);
+      probeKeys.push(fullKey);
+      probeKeys.push(fullKey + ':m');
+    }
+    if (missing.length === 0) return;
+    try {
+      var probe = cache.getAll(probeKeys);
+      var chunkMeta = [];
+      var allChunkKeys = [];
+      for (var m = 0; m < missing.length; m++) {
+        var fk = missing[m];
+        if (probe[fk] !== undefined && probe[fk] !== null) {
+          try {
+            ram[fk] = JSON.parse(probe[fk]);
+          } catch (pe) {
+            // ignore corrupted single entry
+          }
+          continue;
+        }
+        var metaRaw = probe[fk + ':m'];
+        if (!metaRaw) continue;
+        var count = parseInt(metaRaw, 10);
+        if (!count || count < 1) continue;
+        var partKeys = [];
+        for (var c = 0; c < count; c++) {
+          var pk = fk + ':' + c;
+          partKeys.push(pk);
+          allChunkKeys.push(pk);
+        }
+        chunkMeta.push({ fullKey: fk, partKeys: partKeys });
+      }
+      if (allChunkKeys.length === 0) return;
+      var parts = cache.getAll(allChunkKeys);
+      for (var cm = 0; cm < chunkMeta.length; cm++) {
+        var entry = chunkMeta[cm];
+        var joined = '';
+        var complete = true;
+        for (var p = 0; p < entry.partKeys.length; p++) {
+          var part = parts[entry.partKeys[p]];
+          if (part === undefined || part === null) {
+            complete = false;
+            break;
+          }
+          joined += part;
+        }
+        if (complete) {
+          try {
+            ram[entry.fullKey] = JSON.parse(joined);
+          } catch (pe2) {
+            // ignore corrupted chunked entry
+          }
+        }
+      }
+    } catch (e) {
+      // ignore prefetch errors; normal get/getRef will fall back cleanly
+    }
+  }
+
   return {
     get: get,
     getRef: getRef,
     set: set,
     remove: remove,
     clearRam: clearRam,
-    evictRam: evictRam
+    evictRam: evictRam,
+    hasRam: hasRam,
+    prefetch: prefetch
   };
 };

@@ -104,7 +104,23 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   }
 
   function idxCacheKey_(meta, fileKey) {
-    return 't:' + tableName + ':' + fileKey + ':v' + getIndexVersion_(meta, fileKey);
+    return 't:' + tableName + ':' + fileKey;
+  }
+
+  function shardCacheKey_(shardNo) {
+    return 't:' + tableName + ':s' + shardNo;
+  }
+
+  function unwrapEnvelope_(env, expectedVersion) {
+    if (env && typeof env === 'object' && env._v === expectedVersion && Object.prototype.hasOwnProperty.call(env, '_d')) {
+      return env._d;
+    }
+    return undefined;
+  }
+
+  function prefetchHotL2_() {
+    if (cache.hasRam(metaCacheKey_())) return;
+    cache.prefetch([metaCacheKey_(), 't:' + tableName + ':bundle', shardCacheKey_(1)]);
   }
 
   function ensureBundleShape_(bundle, schema) {
@@ -161,17 +177,19 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       if (!meta.indexVersions) meta.indexVersions = {};
       meta.indexVersions.bundle = 1;
       saveMeta_(meta);
-      cache.set(idxCacheKey_(meta, 'bundle'), migrated);
+      cache.set(idxCacheKey_(meta, 'bundle'), { _v: 1, _d: migrated });
       return migrated;
     }
+    var expectedVer = getIndexVersion_(meta, 'bundle');
     if (!forceFresh) {
       var cached = readOnly
         ? cache.getRef(idxCacheKey_(meta, 'bundle'))
         : cache.get(idxCacheKey_(meta, 'bundle'));
-      if (cached !== null) return readOnly ? cached : ensureBundleShape_(cached, schema);
+      var unwrapped = unwrapEnvelope_(cached, expectedVer);
+      if (unwrapped !== undefined) return readOnly ? unwrapped : ensureBundleShape_(unwrapped, schema);
     }
     var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
-    cache.set(idxCacheKey_(meta, 'bundle'), data, undefined, undefined, !!readOnly);
+    cache.set(idxCacheKey_(meta, 'bundle'), { _v: expectedVer, _d: data }, undefined, undefined, !!readOnly);
     return data;
   }
 
@@ -182,19 +200,22 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   function prepareBundleWrite_(meta, bundle) {
     var info = getTableInfo_();
     if (!meta.indexVersions) meta.indexVersions = {};
-    meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
+    var nextVer = getIndexVersion_(meta, 'bundle') + 1;
+    meta.indexVersions.bundle = nextVer;
     var text = JSON.stringify(bundle);
+    var envObj = { _v: nextVer, _d: bundle };
+    var envText = '{"_v":' + nextVer + ',"_d":' + text + '}';
     if (!meta.indexFiles.bundle) {
       var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
       meta.indexFiles.bundle = fNew.id;
-      cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text, true);
+      cache.set(idxCacheKey_(meta, 'bundle'), envObj, undefined, envText, true);
       return null;
     }
     return {
       job: { fileId: meta.indexFiles.bundle, serializedText: text },
       cacheKey: idxCacheKey_(meta, 'bundle'),
-      value: bundle,
-      text: text
+      value: envObj,
+      text: envText
     };
   }
 
@@ -221,13 +242,15 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     if (!fileId) {
       return [];
     }
-    var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+    var expectedVer = meta.shardVersions[shardKey] || 1;
+    var cKey = shardCacheKey_(shardNo);
     if (!forceFresh) {
       var cached = readOnly ? cache.getRef(cKey) : cache.get(cKey);
-      if (cached !== null) return unwrapShard_(cached);
+      var unwrapped = unwrapEnvelope_(cached, expectedVer);
+      if (unwrapped !== undefined) return unwrapShard_(unwrapped);
     }
     var rows = unwrapShard_(Storage.readJsonFile(fileId));
-    cache.set(cKey, rows, undefined, undefined, !!readOnly);
+    cache.set(cKey, { _v: expectedVer, _d: rows }, undefined, undefined, !!readOnly);
     return rows;
   }
 
@@ -242,9 +265,10 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       seen[shardKey] = true;
       var fileId = meta.shards[shardKey];
       if (!fileId) continue;
-      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
-      if (!forceFresh && cache.getRef(cKey) !== null) continue;
-      missing.push({ fileId: fileId, cKey: cKey });
+      var expectedVer = meta.shardVersions[shardKey] || 1;
+      var cKey = shardCacheKey_(shardNo);
+      if (!forceFresh && unwrapEnvelope_(cache.getRef(cKey), expectedVer) !== undefined) continue;
+      missing.push({ fileId: fileId, cKey: cKey, expectedVer: expectedVer });
       missingIds.push(fileId);
     }
     if (missing.length <= 1) return false;
@@ -254,7 +278,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       var item = missing[m];
       if (Object.prototype.hasOwnProperty.call(fetched, item.fileId)) {
         var rows = unwrapShard_(fetched[item.fileId]);
-        cache.set(item.cKey, rows, undefined, undefined, !!readOnly);
+        cache.set(item.cKey, { _v: item.expectedVer, _d: rows }, undefined, undefined, !!readOnly);
       } else {
         allLoaded = false;
       }
@@ -272,15 +296,16 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
       meta.shards[shardKey] = created.id;
       meta.shardVersions[shardKey] = 1;
-      cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText, true);
+      cache.set(shardCacheKey_(shardNo), { _v: 1, _d: rows }, undefined, '{"_v":1,"_d":' + rowsText + '}', true);
       return null;
     }
-    meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+    var nextVer = (meta.shardVersions[shardKey] || 0) + 1;
+    meta.shardVersions[shardKey] = nextVer;
     return {
       job: { fileId: meta.shards[shardKey], serializedText: payloadText },
-      cacheKey: 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey],
-      value: rows,
-      text: rowsText
+      cacheKey: shardCacheKey_(shardNo),
+      value: { _v: nextVer, _d: rows },
+      text: '{"_v":' + nextVer + ',"_d":' + rowsText + '}'
     };
   }
 
@@ -526,6 +551,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     if (id === undefined || id === null) return null;
     var info = getTableInfo_();
     var schema = getSchema_(info);
+    prefetchHotL2_();
     var meta = loadMeta_(false, true);
     var bundle = loadBundle_(meta, schema, false, true);
     var loc = bundle.pk && bundle.pk[String(id)];
@@ -540,6 +566,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     var info = getTableInfo_();
     var schema = getSchema_(info);
     if (schema.unique.indexOf(field) !== -1) {
+      prefetchHotL2_();
       var meta = loadMeta_(false, true);
       var bundle = loadBundle_(meta, schema, false, true);
       var uIdx = (bundle.unique && bundle.unique[field]) || {};
@@ -560,6 +587,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   function where(filter, options) {
     var info = getTableInfo_();
     var schema = getSchema_(info);
+    prefetchHotL2_();
     var meta = loadMeta_(false, true);
     var bundle = loadBundle_(meta, schema, false, true);
     var pk = bundle.pk || {};

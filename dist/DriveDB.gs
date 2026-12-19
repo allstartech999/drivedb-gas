@@ -703,6 +703,8 @@ var DriveDB = (function () {
             for (var i = 0; i < chunks.length; i++) {
               map[fullKey + ':' + i] = chunks[i];
             }
+            // Remove any previous single-key entry so chunked data is never shadowed
+            cache.removeAll([fullKey]);
             cache.putAll(map, ttl);
           }
         } catch (e) {
@@ -750,13 +752,94 @@ var DriveDB = (function () {
       delete ram[makeKey_(key)];
     }
 
+    function hasRam(key) {
+      if (!isEnabled) return false;
+      return Object.prototype.hasOwnProperty.call(ram, makeKey_(key));
+    }
+
+    /**
+     * Batch-load multiple keys from L2 CacheService into L1 RAM in 1 round-trip
+     * (plus at most 1 extra round-trip if any key is chunked > 80 KB).
+     * @param {string[]} keys
+     */
+    function prefetch(keys) {
+      if (!isEnabled || !keys || keys.length === 0) return;
+      var cache = getScriptCache_();
+      if (!cache) return;
+      var missing = [];
+      var probeKeys = [];
+      var seen = {};
+      for (var i = 0; i < keys.length; i++) {
+        var fullKey = makeKey_(keys[i]);
+        if (seen[fullKey] || Object.prototype.hasOwnProperty.call(ram, fullKey)) continue;
+        seen[fullKey] = true;
+        missing.push(fullKey);
+        probeKeys.push(fullKey);
+        probeKeys.push(fullKey + ':m');
+      }
+      if (missing.length === 0) return;
+      try {
+        var probe = cache.getAll(probeKeys);
+        var chunkMeta = [];
+        var allChunkKeys = [];
+        for (var m = 0; m < missing.length; m++) {
+          var fk = missing[m];
+          if (probe[fk] !== undefined && probe[fk] !== null) {
+            try {
+              ram[fk] = JSON.parse(probe[fk]);
+            } catch (pe) {
+              // ignore corrupted single entry
+            }
+            continue;
+          }
+          var metaRaw = probe[fk + ':m'];
+          if (!metaRaw) continue;
+          var count = parseInt(metaRaw, 10);
+          if (!count || count < 1) continue;
+          var partKeys = [];
+          for (var c = 0; c < count; c++) {
+            var pk = fk + ':' + c;
+            partKeys.push(pk);
+            allChunkKeys.push(pk);
+          }
+          chunkMeta.push({ fullKey: fk, partKeys: partKeys });
+        }
+        if (allChunkKeys.length === 0) return;
+        var parts = cache.getAll(allChunkKeys);
+        for (var cm = 0; cm < chunkMeta.length; cm++) {
+          var entry = chunkMeta[cm];
+          var joined = '';
+          var complete = true;
+          for (var p = 0; p < entry.partKeys.length; p++) {
+            var part = parts[entry.partKeys[p]];
+            if (part === undefined || part === null) {
+              complete = false;
+              break;
+            }
+            joined += part;
+          }
+          if (complete) {
+            try {
+              ram[entry.fullKey] = JSON.parse(joined);
+            } catch (pe2) {
+              // ignore corrupted chunked entry
+            }
+          }
+        }
+      } catch (e) {
+        // ignore prefetch errors; normal get/getRef will fall back cleanly
+      }
+    }
+
     return {
       get: get,
       getRef: getRef,
       set: set,
       remove: remove,
       clearRam: clearRam,
-      evictRam: evictRam
+      evictRam: evictRam,
+      hasRam: hasRam,
+      prefetch: prefetch
     };
   };
 
@@ -1144,7 +1227,23 @@ var DriveDB = (function () {
     }
 
     function idxCacheKey_(meta, fileKey) {
-      return 't:' + tableName + ':' + fileKey + ':v' + getIndexVersion_(meta, fileKey);
+      return 't:' + tableName + ':' + fileKey;
+    }
+
+    function shardCacheKey_(shardNo) {
+      return 't:' + tableName + ':s' + shardNo;
+    }
+
+    function unwrapEnvelope_(env, expectedVersion) {
+      if (env && typeof env === 'object' && env._v === expectedVersion && Object.prototype.hasOwnProperty.call(env, '_d')) {
+        return env._d;
+      }
+      return undefined;
+    }
+
+    function prefetchHotL2_() {
+      if (cache.hasRam(metaCacheKey_())) return;
+      cache.prefetch([metaCacheKey_(), 't:' + tableName + ':bundle', shardCacheKey_(1)]);
     }
 
     function ensureBundleShape_(bundle, schema) {
@@ -1201,17 +1300,19 @@ var DriveDB = (function () {
         if (!meta.indexVersions) meta.indexVersions = {};
         meta.indexVersions.bundle = 1;
         saveMeta_(meta);
-        cache.set(idxCacheKey_(meta, 'bundle'), migrated);
+        cache.set(idxCacheKey_(meta, 'bundle'), { _v: 1, _d: migrated });
         return migrated;
       }
+      var expectedVer = getIndexVersion_(meta, 'bundle');
       if (!forceFresh) {
         var cached = readOnly
           ? cache.getRef(idxCacheKey_(meta, 'bundle'))
           : cache.get(idxCacheKey_(meta, 'bundle'));
-        if (cached !== null) return readOnly ? cached : ensureBundleShape_(cached, schema);
+        var unwrapped = unwrapEnvelope_(cached, expectedVer);
+        if (unwrapped !== undefined) return readOnly ? unwrapped : ensureBundleShape_(unwrapped, schema);
       }
       var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
-      cache.set(idxCacheKey_(meta, 'bundle'), data, undefined, undefined, !!readOnly);
+      cache.set(idxCacheKey_(meta, 'bundle'), { _v: expectedVer, _d: data }, undefined, undefined, !!readOnly);
       return data;
     }
 
@@ -1222,19 +1323,22 @@ var DriveDB = (function () {
     function prepareBundleWrite_(meta, bundle) {
       var info = getTableInfo_();
       if (!meta.indexVersions) meta.indexVersions = {};
-      meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
+      var nextVer = getIndexVersion_(meta, 'bundle') + 1;
+      meta.indexVersions.bundle = nextVer;
       var text = JSON.stringify(bundle);
+      var envObj = { _v: nextVer, _d: bundle };
+      var envText = '{"_v":' + nextVer + ',"_d":' + text + '}';
       if (!meta.indexFiles.bundle) {
         var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle, text);
         meta.indexFiles.bundle = fNew.id;
-        cache.set(idxCacheKey_(meta, 'bundle'), bundle, undefined, text, true);
+        cache.set(idxCacheKey_(meta, 'bundle'), envObj, undefined, envText, true);
         return null;
       }
       return {
         job: { fileId: meta.indexFiles.bundle, serializedText: text },
         cacheKey: idxCacheKey_(meta, 'bundle'),
-        value: bundle,
-        text: text
+        value: envObj,
+        text: envText
       };
     }
 
@@ -1261,13 +1365,15 @@ var DriveDB = (function () {
       if (!fileId) {
         return [];
       }
-      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+      var expectedVer = meta.shardVersions[shardKey] || 1;
+      var cKey = shardCacheKey_(shardNo);
       if (!forceFresh) {
         var cached = readOnly ? cache.getRef(cKey) : cache.get(cKey);
-        if (cached !== null) return unwrapShard_(cached);
+        var unwrapped = unwrapEnvelope_(cached, expectedVer);
+        if (unwrapped !== undefined) return unwrapShard_(unwrapped);
       }
       var rows = unwrapShard_(Storage.readJsonFile(fileId));
-      cache.set(cKey, rows, undefined, undefined, !!readOnly);
+      cache.set(cKey, { _v: expectedVer, _d: rows }, undefined, undefined, !!readOnly);
       return rows;
     }
 
@@ -1282,9 +1388,10 @@ var DriveDB = (function () {
         seen[shardKey] = true;
         var fileId = meta.shards[shardKey];
         if (!fileId) continue;
-        var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
-        if (!forceFresh && cache.getRef(cKey) !== null) continue;
-        missing.push({ fileId: fileId, cKey: cKey });
+        var expectedVer = meta.shardVersions[shardKey] || 1;
+        var cKey = shardCacheKey_(shardNo);
+        if (!forceFresh && unwrapEnvelope_(cache.getRef(cKey), expectedVer) !== undefined) continue;
+        missing.push({ fileId: fileId, cKey: cKey, expectedVer: expectedVer });
         missingIds.push(fileId);
       }
       if (missing.length <= 1) return false;
@@ -1294,7 +1401,7 @@ var DriveDB = (function () {
         var item = missing[m];
         if (Object.prototype.hasOwnProperty.call(fetched, item.fileId)) {
           var rows = unwrapShard_(fetched[item.fileId]);
-          cache.set(item.cKey, rows, undefined, undefined, !!readOnly);
+          cache.set(item.cKey, { _v: item.expectedVer, _d: rows }, undefined, undefined, !!readOnly);
         } else {
           allLoaded = false;
         }
@@ -1312,15 +1419,16 @@ var DriveDB = (function () {
         var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, null, payloadText);
         meta.shards[shardKey] = created.id;
         meta.shardVersions[shardKey] = 1;
-        cache.set('t:' + tableName + ':s' + shardNo + ':v1', rows, undefined, rowsText, true);
+        cache.set(shardCacheKey_(shardNo), { _v: 1, _d: rows }, undefined, '{"_v":1,"_d":' + rowsText + '}', true);
         return null;
       }
-      meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+      var nextVer = (meta.shardVersions[shardKey] || 0) + 1;
+      meta.shardVersions[shardKey] = nextVer;
       return {
         job: { fileId: meta.shards[shardKey], serializedText: payloadText },
-        cacheKey: 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey],
-        value: rows,
-        text: rowsText
+        cacheKey: shardCacheKey_(shardNo),
+        value: { _v: nextVer, _d: rows },
+        text: '{"_v":' + nextVer + ',"_d":' + rowsText + '}'
       };
     }
 
@@ -1566,6 +1674,7 @@ var DriveDB = (function () {
       if (id === undefined || id === null) return null;
       var info = getTableInfo_();
       var schema = getSchema_(info);
+      prefetchHotL2_();
       var meta = loadMeta_(false, true);
       var bundle = loadBundle_(meta, schema, false, true);
       var loc = bundle.pk && bundle.pk[String(id)];
@@ -1580,6 +1689,7 @@ var DriveDB = (function () {
       var info = getTableInfo_();
       var schema = getSchema_(info);
       if (schema.unique.indexOf(field) !== -1) {
+        prefetchHotL2_();
         var meta = loadMeta_(false, true);
         var bundle = loadBundle_(meta, schema, false, true);
         var uIdx = (bundle.unique && bundle.unique[field]) || {};
@@ -1600,6 +1710,7 @@ var DriveDB = (function () {
     function where(filter, options) {
       var info = getTableInfo_();
       var schema = getSchema_(info);
+      prefetchHotL2_();
       var meta = loadMeta_(false, true);
       var bundle = loadBundle_(meta, schema, false, true);
       var pk = bundle.pk || {};
