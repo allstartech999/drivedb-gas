@@ -97,12 +97,12 @@ DriveDB/
 
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
-> **Library Script ID:** `1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3`  
-> **Version ล่าสุด:** `7` · **Identifier:** `DriveDB`
+> **Library Script ID:** `1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV`  
+> **Version ล่าสุด:** `1` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `7`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `1`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
@@ -185,7 +185,13 @@ db.defineTable('students', {
   defaults: { status: 'active' }     // ค่าเริ่มต้นเมื่อ insert
 });
 
-const students = db.table('students');
+// หรือประกาศหลายตารางรวดเดียวด้วย defineTables()
+const tables = db.defineTables({
+  students: { autoId: 'seq', unique: ['code'], indexes: ['grade'] },
+  teachers: { autoId: 'uuid', unique: ['email'] }
+});
+
+const students = tables.students;
 ```
 
 > เรียก `defineTable()` ซ้ำเพื่อเพิ่ม index ใหม่ได้ (**Schema Evolution**) ระบบจะ merge schema และเรียก `rebuildIndex()` ให้อัตโนมัติโดยข้อมูลเดิมไม่หาย
@@ -201,6 +207,8 @@ students.insertMany([
 
 // Read
 const byId = students.findById('1');
+const hasId = students.exists('1');                   // true / false
+const allRows = students.all({ orderBy: 'score', order: 'desc' });
 const byCode = students.findUnique('code', '67002');
 const one = students.findOne({ grade: 'M1', room: '1' });
 const total = students.count();                       // O(1) จาก _meta.json
@@ -212,17 +220,34 @@ const top20 = students.where(
   { orderBy: 'score', order: 'desc', offset: 0, limit: 20, select: ['id', 'name', 'score'] }
 );
 
+// หรือใช้ Chainable Query Builder (.query()) ที่อ่านง่ายกว่า
+const topM1 = students.query()
+  .where('score', '>=', 80)
+  .whereIn('grade', ['M1', 'M2'])
+  .orderBy('score', 'desc')
+  .offset(0)
+  .limit(20)
+  .select(['id', 'name', 'score'])
+  .get(); // รองรับ .get() / .all() / .first() / .count() / .update(patch) / .delete()
+
 // Update (รองรับ Optimistic Locking)
 students.update('1', { room: '2', score: 95 }, { expectedVersion: byId._v });
 students.updateMany([
   { id: '2', patch: { score: 99 } },
   { id: '3', patch: { room: '3' } }
 ]);
+students.updateWhere({ grade: 'M1' }, { status: 'active' });
 students.upsert({ id: '4', code: '67004', name: 'มานะ', grade: 'M2', score: 78 });
+students.upsertMany([
+  { id: '4', code: '67004', name: 'มานะ (แก้)', grade: 'M2', score: 82 },
+  { id: '5', code: '67005', name: 'ปิติ', grade: 'M2', score: 75 }
+]);
 
-// Delete (Soft Delete / Tombstone)
+// Delete (Soft Delete / Tombstone) & Truncate
 students.delete('4');
 students.deleteMany(['2', '3']);
+students.deleteWhere({ status: 'inactive' });
+students.truncate(); // ล้างข้อมูล + tombstone ทั้งตารางและรีเซ็ต shard_1
 ```
 
 ### Atomic Transaction & Batch Buffer (แนะนำสำหรับงานเขียนหลายรายการ)
@@ -245,11 +270,17 @@ tx.commit();
 ```javascript
 students.healthCheck();     // ตรวจสอบความสอดคล้องของ PK index กับ rowCount
 students.compact();         // ล้าง tombstone ที่ถูกลบแล้ว และจัดเรียง shard ใหม่
+db.compactAll();            // compact ทุกตารางในฐานข้อมูล
 students.rebuildIndex();    // สร้าง _idx_bundle.json ใหม่จากทุก shard
 
+// เมื่อรันใน Sheet-bound script สามารถละ spreadsheetId และ sheetName ได้ (default เป็น Active Sheet)
+db.importFromSheet('students');
+db.syncViewToSheet('students');
+db.syncAllToSheet(); // sync ทุกตารางลงแท็บชื่อเดียวกับตาราง
+
+// หรือระบุ spreadsheetId / sheetName / filter / options แบบเต็ม
 db.importFromSheet('students', 'SPREADSHEET_ID', 'Sheet1', { batchSize: 500 });
 db.exportToSheet('students', 'SPREADSHEET_ID', 'Exported', { status: 'active' });
-// Option 1: Zero-impact read-only view (เหมาะกับ Time-driven trigger)
 db.syncViewToSheet('students', 'SPREADSHEET_ID', 'ReportView', { status: 'active' }, {
   columns: [
     { key: 'code', label: 'รหัส' },
@@ -259,9 +290,20 @@ db.syncViewToSheet('students', 'SPREADSHEET_ID', 'ReportView', { status: 'active
   orderBy: 'score',
   order: 'desc'
 });
+
+// สร้างเมนู DriveDB บน Google Sheet (เรียกใน onOpen)
+function onOpen() {
+  DriveDB.connect().createSheetMenu();
+}
+function drivedbSyncAll() { DriveDB.connect().syncAllToSheet(); }
+function drivedbShowStatus() { Logger.log(JSON.stringify(DriveDB.connect().status(), null, 2)); }
+function drivedbCompactAll() { DriveDB.connect().compactAll(); }
+
 students.getVersion();      // อ่าน version จาก _meta.json (L1/L2 cache)
+db.getFolderUrl();          // ลิงก์เปิดโฟลเดอร์ฐานข้อมูลบน Google Drive
+db.status();                // สรุปสถานะรวม (driveApiV3Enabled, totalRows, tombstones, tips)
 db.clearCache();            // ล้าง L1 RAM cache ใน execution ปัจจุบัน
-db.info();                  // ข้อมูล engineVersion, dbId, folderId, driver, tables
+db.info();                  // ข้อมูล engineVersion, dbId, folderId, folderUrl, driver, tables
 ```
 
 ---

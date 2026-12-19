@@ -731,6 +731,100 @@
       .feat-grid { grid-template-columns: 1fr; }
       .hero { padding: 3rem 1.1rem 2.75rem; }
     }
+    /* Visual Setup Guide */
+    .setup-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 20px;
+    }
+    .setup-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .setup-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+    .setup-step-num {
+      flex-shrink: 0;
+      width: 32px;
+      height: 32px;
+      border-radius: 10px;
+      background: var(--grad-brand);
+      color: #ffffff;
+      font-weight: 700;
+      font-size: 15px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 4px 12px rgba(79, 70, 229, 0.25);
+    }
+    .setup-head h3 {
+      margin: 0 0 2px;
+      font-size: 16.5px;
+      line-height: 1.35;
+    }
+    .setup-head p {
+      margin: 0;
+      font-size: 13.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .setup-visual {
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      background: #f8fafc;
+    }
+    [data-theme="dark"] .setup-visual {
+      border-color: #334155;
+      background: #0f172a;
+    }
+    .setup-visual svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .setup-id-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: var(--surface-alt);
+      border: 1px dashed var(--indigo);
+      font-family: "JetBrains Mono", monospace;
+      font-size: 11.5px;
+      word-break: break-all;
+    }
+    .setup-id-bar .copy-btn {
+      flex-shrink: 0;
+      padding: 5px 10px;
+      font-size: 12px;
+    }
+    .setup-note {
+      margin-top: 18px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.08);
+      font-size: 13.5px;
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .setup-note strong { color: #b45309; }
+    [data-theme="dark"] .setup-note strong { color: #fbbf24; }
+    @media (max-width: 860px) {
+      .setup-grid { grid-template-columns: 1fr; }
+    }
   </style>
 </head>
 <body>
@@ -749,6 +843,7 @@
       <nav class="nav-links">
         <a href="#features" class="hide-sm">จุดเด่น</a>
         <a href="#benchmark" class="hide-sm">Benchmark</a>
+        <a href="#setup">ตั้งค่า</a>
         <a href="#quickstart">เริ่มใช้งาน</a>
         <a href="#api" class="hide-sm">API</a>
         <a href="viewer.html" style="color:var(--indigo);font-weight:600">DB Viewer</a>
@@ -1182,6 +1277,217 @@
       </div>
     </section>
 
+    <section id="setup">
+      <div class="sec-head">
+        <div class="sec-tag">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+          </svg>
+          <span>Visual Setup Guide</span>
+        </div>
+        <h2>วิธีตั้งค่าแบบทีละขั้น (พร้อมภาพประกอบ)</h2>
+        <p class="sec-lead">ทำตาม 4 ขั้นตอนด้านล่างใช้เวลาไม่ถึง 1 นาที เพื่อติดตั้ง <strong>DriveDB Library</strong> และเปิด <strong>Drive API v3</strong></p>
+      </div>
+
+      <div class="setup-grid">
+        <!-- Step 1 -->
+        <article class="setup-card">
+          <div class="setup-head">
+            <span class="setup-step-num">1</span>
+            <div>
+              <h3>กดปุ่ม <code>+</code> ข้างเมนู Libraries</h3>
+              <p>ในโปรเจกต์ Google Apps Script (หรือจาก Google Sheet → <strong>Extensions → Apps Script</strong>) มองแถบเมนูด้านซ้ายแล้วกดปุ่ม <strong>+</strong> ข้าง <strong>Libraries</strong></p>
+            </div>
+          </div>
+          <div class="setup-visual">
+            <svg viewBox="0 0 460 225" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ภาพประกอบการกดปุ่ม + ที่ Libraries ใน Google Apps Script">
+              <rect width="460" height="225" fill="#f8fafc"/>
+              <!-- Top bar -->
+              <rect width="460" height="34" fill="#ffffff"/>
+              <line x1="0" y1="34" x2="460" y2="34" stroke="#e2e8f0"/>
+              <circle cx="18" cy="17" r="5" fill="#f43f5e"/>
+              <circle cx="34" cy="17" r="5" fill="#f59e0b"/>
+              <circle cx="50" cy="17" r="5" fill="#10b981"/>
+              <text x="72" y="21" font-family="IBM Plex Sans Thai, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Apps Script Editor</text>
+              <!-- Left rail -->
+              <rect y="34" width="38" height="191" fill="#ffffff"/>
+              <line x1="38" y1="34" x2="38" y2="225" stroke="#e2e8f0"/>
+              <rect x="7" y="48" width="24" height="24" rx="6" fill="#eff6ff"/>
+              <path d="M14 55l-3 5 3 5M24 55l3 5-3 5" stroke="#2563eb" stroke-width="1.6" fill="none" stroke-linecap="round"/>
+              <!-- Sidebar -->
+              <rect x="38" y="34" width="182" height="191" fill="#ffffff"/>
+              <line x1="220" y1="34" x2="220" y2="225" stroke="#e2e8f0"/>
+              <text x="52" y="57" font-family="sans-serif" font-size="11" font-weight="700" fill="#475569">Files</text>
+              <text x="196" y="57" font-family="sans-serif" font-size="15" fill="#64748b">+</text>
+              <rect x="46" y="65" width="166" height="24" rx="5" fill="#f1f5f9"/>
+              <text x="56" y="81" font-family="JetBrains Mono, monospace" font-size="10.5" fill="#334155">Code.gs</text>
+              <!-- Libraries highlighted -->
+              <rect x="44" y="101" width="170" height="32" rx="7" fill="#eef2ff" stroke="#4f46e5" stroke-width="1.8"/>
+              <text x="54" y="121" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#312e81">Libraries</text>
+              <circle cx="199" cy="117" r="11" fill="#4f46e5"/>
+              <text x="199" y="122" text-anchor="middle" font-family="sans-serif" font-size="16" font-weight="700" fill="#ffffff">+</text>
+              <!-- Callout arrow -->
+              <path d="M250 117 L218 117" stroke="#f43f5e" stroke-width="2.2"/>
+              <polygon points="215,117 223,112 223,122" fill="#f43f5e"/>
+              <rect x="252" y="100" width="184" height="34" rx="8" fill="#fff1f2" stroke="#f43f5e" stroke-width="1.4"/>
+              <circle cx="268" cy="117" r="9" fill="#f43f5e"/>
+              <text x="268" y="121" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#fff">1</text>
+              <text x="284" y="121" font-family="IBM Plex Sans Thai, sans-serif" font-size="11.5" font-weight="600" fill="#9f1239">กดปุ่ม + เพื่อเพิ่ม Library</text>
+              <!-- Services -->
+              <text x="52" y="160" font-family="sans-serif" font-size="11" font-weight="700" fill="#475569">Services</text>
+              <text x="196" y="160" font-family="sans-serif" font-size="15" fill="#64748b">+</text>
+              <!-- Fake code area -->
+              <rect x="240" y="54" width="160" height="8" rx="4" fill="#e2e8f0"/>
+              <rect x="240" y="70" width="110" height="8" rx="4" fill="#e2e8f0"/>
+              <rect x="240" y="160" width="180" height="8" rx="4" fill="#e2e8f0"/>
+              <rect x="240" y="176" width="135" height="8" rx="4" fill="#e2e8f0"/>
+              <rect x="240" y="192" width="90" height="8" rx="4" fill="#e2e8f0"/>
+            </svg>
+          </div>
+        </article>
+
+        <!-- Step 2 -->
+        <article class="setup-card">
+          <div class="setup-head">
+            <span class="setup-step-num">2</span>
+            <div>
+              <h3>วาง Script ID → Look up → Add</h3>
+              <p>วาง Script ID ด้านล่าง กด <strong>Look up</strong> เลือก Version <strong>1</strong> ตั้ง Identifier เป็น <strong>DriveDB</strong> แล้วกด <strong>Add</strong></p>
+            </div>
+          </div>
+          <div class="setup-id-bar">
+            <span id="setup-script-id">1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV</span>
+            <button class="copy-btn" type="button" data-copy="setup-script-id">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>คัดลอก</span>
+            </button>
+          </div>
+          <div class="setup-visual">
+            <svg viewBox="0 0 460 225" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ภาพประกอบหน้าต่าง Add a library และช่องวาง Script ID">
+              <rect width="460" height="225" fill="#e2e8f0"/>
+              <!-- Modal card -->
+              <rect x="24" y="14" width="412" height="197" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+              <text x="44" y="42" font-family="sans-serif" font-size="14" font-weight="700" fill="#0f172a">Add a library</text>
+              <!-- Script ID field -->
+              <text x="44" y="64" font-family="sans-serif" font-size="10.5" fill="#475569">Script ID</text>
+              <rect x="44" y="70" width="290" height="30" rx="6" fill="#f8fafc" stroke="#4f46e5" stroke-width="1.5"/>
+              <text x="52" y="89" font-family="JetBrains Mono, monospace" font-size="8.6" fill="#1e293b">1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHu...</text>
+              <!-- Look up button -->
+              <rect x="342" y="70" width="74" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.6"/>
+              <text x="379" y="89" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="600" fill="#1d4ed8">Look up</text>
+              <circle cx="416" cy="70" r="9" fill="#2563eb"/>
+              <text x="416" y="74" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">2</text>
+              <!-- Version -->
+              <text x="44" y="122" font-family="sans-serif" font-size="10.5" fill="#475569">Version</text>
+              <rect x="44" y="128" width="175" height="30" rx="6" fill="#ffffff" stroke="#10b981" stroke-width="1.6"/>
+              <text x="56" y="147" font-family="sans-serif" font-size="11" font-weight="600" fill="#0f172a">1 (v1.0.0 - DriveDB Library)</text>
+              <circle cx="218" cy="128" r="9" fill="#10b981"/>
+              <text x="218" y="132" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">3</text>
+              <!-- Identifier -->
+              <text x="240" y="122" font-family="sans-serif" font-size="10.5" fill="#475569">Identifier</text>
+              <rect x="240" y="128" width="176" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+              <text x="252" y="147" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="600" fill="#0f172a">DriveDB</text>
+              <!-- Footer buttons -->
+              <text x="305" y="191" font-family="sans-serif" font-size="11.5" fill="#64748b">Cancel</text>
+              <rect x="352" y="172" width="64" height="28" rx="6" fill="#2563eb"/>
+              <text x="384" y="190" text-anchor="middle" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#ffffff">Add</text>
+              <circle cx="416" cy="172" r="9" fill="#f43f5e"/>
+              <text x="416" y="176" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">4</text>
+            </svg>
+          </div>
+        </article>
+
+        <!-- Step 3 -->
+        <article class="setup-card">
+          <div class="setup-head">
+            <span class="setup-step-num">3</span>
+            <div>
+              <h3>เปิด Services → Drive API (v3)</h3>
+              <p>กดปุ่ม <strong>+</strong> ข้าง <strong>Services</strong> เลือก <strong>Drive API</strong> เวอร์ชัน <strong>v3</strong> (Identifier: <code>Drive</code>) แล้วกด <strong>Add</strong></p>
+            </div>
+          </div>
+          <div class="setup-visual">
+            <svg viewBox="0 0 460 225" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ภาพประกอบการเพิ่ม Drive API v3 ใน Services">
+              <rect width="460" height="225" fill="#f1f5f9"/>
+              <!-- Mini sidebar -->
+              <rect width="128" height="225" fill="#ffffff"/>
+              <line x1="128" y1="0" x2="128" y2="225" stroke="#e2e8f0"/>
+              <text x="14" y="42" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#64748b">Libraries</text>
+              <text x="20" y="62" font-family="JetBrains Mono, monospace" font-size="10" fill="#4f46e5">DriveDB</text>
+              <rect x="8" y="84" width="112" height="30" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+              <text x="16" y="103" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#065f46">Services</text>
+              <circle cx="106" cy="99" r="9.5" fill="#10b981"/>
+              <text x="106" y="103" text-anchor="middle" font-family="sans-serif" font-size="13.5" font-weight="700" fill="#fff">+</text>
+              <!-- Modal -->
+              <rect x="148" y="20" width="292" height="185" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+              <text x="168" y="48" font-family="sans-serif" font-size="13.5" font-weight="700" fill="#0f172a">Add a service</text>
+              <text x="168" y="70" font-family="sans-serif" font-size="10" fill="#475569">Service</text>
+              <rect x="168" y="76" width="252" height="30" rx="6" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+              <text x="180" y="95" font-family="sans-serif" font-size="11.5" font-weight="700" fill="#065f46">Drive API</text>
+              <circle cx="420" cy="76" r="9" fill="#10b981"/>
+              <text x="420" y="80" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">1</text>
+              <text x="168" y="126" font-family="sans-serif" font-size="10" fill="#475569">Version</text>
+              <rect x="168" y="132" width="112" height="28" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+              <text x="180" y="150" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0f172a">v3</text>
+              <text x="294" y="126" font-family="sans-serif" font-size="10" fill="#475569">Identifier</text>
+              <rect x="294" y="132" width="126" height="28" rx="6" fill="#f8fafc" stroke="#cbd5e1"/>
+              <text x="306" y="150" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600" fill="#0f172a">Drive</text>
+              <rect x="356" y="170" width="64" height="26" rx="6" fill="#2563eb"/>
+              <text x="388" y="187" text-anchor="middle" font-family="sans-serif" font-size="11" font-weight="700" fill="#fff">Add</text>
+              <circle cx="420" cy="170" r="9" fill="#f43f5e"/>
+              <text x="420" y="174" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">2</text>
+            </svg>
+          </div>
+        </article>
+
+        <!-- Step 4 -->
+        <article class="setup-card">
+          <div class="setup-head">
+            <span class="setup-step-num">4</span>
+            <div>
+              <h3>วางโค้ดแล้วกด <code>Run</code> ครั้งแรก</h3>
+              <p>กด <strong>Run</strong> เพื่ออนุญาตสิทธิ์ <strong>Google Drive</strong> (และ Sheets หากใช้ <code>syncViewToSheet</code>) ระบบจะสร้างโฟลเดอร์ DB ให้อัตโนมัติ</p>
+            </div>
+          </div>
+          <div class="setup-visual">
+            <svg viewBox="0 0 460 225" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="ภาพประกอบการกด Run และหน้าต่างอนุญาตสิทธิ์">
+              <rect width="460" height="225" fill="#f8fafc"/>
+              <!-- Toolbar -->
+              <rect width="460" height="46" fill="#ffffff"/>
+              <line x1="0" y1="46" x2="460" y2="46" stroke="#e2e8f0"/>
+              <rect x="18" y="9" width="76" height="28" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.8"/>
+              <polygon points="32,17 32,29 42,23" fill="#2563eb"/>
+              <text x="49" y="27" font-family="sans-serif" font-size="12" font-weight="700" fill="#1d4ed8">Run</text>
+              <circle cx="94" cy="9" r="9" fill="#f43f5e"/>
+              <text x="94" y="13" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">1</text>
+              <rect x="114" y="11" width="128" height="24" rx="5" fill="#f1f5f9"/>
+              <text x="126" y="27" font-family="JetBrains Mono, monospace" font-size="10.5" fill="#334155">quickStart</text>
+              <!-- OAuth popup preview -->
+              <rect x="64" y="64" width="332" height="142" rx="12" fill="#ffffff" stroke="#cbd5e1"/>
+              <text x="84" y="91" font-family="IBM Plex Sans Thai, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Authorization required</text>
+              <text x="84" y="112" font-family="IBM Plex Sans Thai, sans-serif" font-size="10.8" fill="#475569">อนุญาตสิทธิ์ครั้งแรกสำหรับการใช้งาน DriveDB</text>
+              <rect x="84" y="124" width="138" height="28" rx="6" fill="#ecfdf5" stroke="#a7f3d0"/>
+              <text x="96" y="142" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#065f46">✓ Google Drive</text>
+              <rect x="234" y="124" width="142" height="28" rx="6" fill="#eff6ff" stroke="#bfdbfe"/>
+              <text x="246" y="142" font-family="sans-serif" font-size="10.5" font-weight="600" fill="#1e40af">✓ Google Sheets</text>
+              <rect x="256" y="164" width="120" height="28" rx="6" fill="#2563eb"/>
+              <text x="316" y="182" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#fff">Review permissions</text>
+              <circle cx="376" cy="164" r="9" fill="#10b981"/>
+              <text x="376" y="168" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">2</text>
+            </svg>
+          </div>
+        </article>
+      </div>
+
+      <div class="setup-note">
+        <strong>สำคัญ:</strong> โค้ดไม่สามารถเปิด <strong>Drive API v3</strong> ให้โปรเจกต์ของผู้ใช้แบบอัตโนมัติได้ ต้องกดเปิดเองตามขั้นที่ 3 เพียงครั้งเดียว (ถ้าไม่เปิด ระบบจะ fallback ไปใช้ <code>DriveApp</code> ให้อัตโนมัติโดยไม่พัง) และข้อมูลจะถูกเก็บเป็นไฟล์ JSON บน Google Drive — หากต้องการให้แสดงบนแท็บ Sheet ให้เรียก <code>db.syncViewToSheet('ชื่อตาราง')</code>
+      </div>
+    </section>
+
     <section id="quickstart">
       <div class="sec-head">
         <div class="sec-tag">
@@ -1301,7 +1607,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
       <div class="tab-panel" id="panel-lib">
         <div class="code-wrap">
           <div class="code-head">
-            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 6 · Identifier: DriveDB</span>
+            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 1 · Identifier: DriveDB</span>
             <button class="copy-btn" type="button" data-copy="code-lib">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -1311,8 +1617,8 @@ tx.<span class="tk-f">commit</span>();</code></pre>
             </button>
           </div>
           <pre id="code-lib"><code><span class="tk-c">// 1. ในโปรเจกต์ GAS กด "+" ที่ Libraries แล้ววาง Script ID นี้:</span>
-<span class="tk-c">//    1q2MoHdrIM6-LNhtP-_5BEfFIddTukF3w3wh8cXitU7mc6ddW3_mrqxj3</span>
-<span class="tk-c">//    เลือก Version: 6  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
+<span class="tk-c">//    1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV</span>
+<span class="tk-c">//    เลือก Version: 1  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
 
 <span class="tk-c">// 2. เชื่อมต่อฐานข้อมูล (เลือกใช้แบบใดแบบหนึ่ง)</span>
 <span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Sheet-bound: วางข้างไฟล์ Sheet | Standalone: My Drive root</span>
@@ -1398,16 +1704,19 @@ db.<span class="tk-f">syncViewToSheet</span>(<span class="tk-s">'students'</span
             <tr><td><span class="cat bg-indigo-soft">CONN</span></td><td><code>DriveDB.connectBesideSheet(name?, opts?)</code></td><td>สร้าง/เปิดโฟลเดอร์ DB วางคู่กับ Google Sheet ที่ผูกกับสคริปต์</td></tr>
             <tr><td><span class="cat bg-indigo-soft">CONN</span></td><td><code>DriveDB.openById(idOrUrl, opts?)</code></td><td>เปิด DB จาก Folder ID หรือ Drive URL โดยตรง</td></tr>
             <tr><td><span class="cat bg-indigo-soft">CONN</span></td><td><code>DriveDB.create(name, parentId?, opts?)</code></td><td>สร้างโฟลเดอร์ DB ใหม่</td></tr>
-            <tr><td><span class="cat bg-violet-soft">SCHEMA</span></td><td><code>db.defineTable(name, schema)</code></td><td>สร้างตารางหรือ merge schema ใหม่พร้อม auto-rebuild index</td></tr>
+            <tr><td><span class="cat bg-violet-soft">SCHEMA</span></td><td><code>db.defineTable(name, schema)</code> / <code>defineTables(map)</code></td><td>สร้างตารางเดี่ยวหรือหลายตารางรวดเดียว พร้อม merge schema และ auto-rebuild index</td></tr>
             <tr><td><span class="cat bg-emerald-soft">WRITE</span></td><td><code>table.insert(row)</code> / <code>insertMany(rows)</code></td><td>เพิ่มข้อมูล 1 แถว หรือหลายแถวแบบ batch</td></tr>
-            <tr><td><span class="cat bg-cyan-soft">READ</span></td><td><code>table.findById(id)</code> / <code>findUnique(field, val)</code></td><td>ค้นหา O(1) ผ่าน PK / Unique index</td></tr>
-            <tr><td><span class="cat bg-cyan-soft">READ</span></td><td><code>table.where(filter, opts?)</code></td><td>รองรับ <code>eq</code>, <code>ne</code>, <code>in</code>, <code>gt</code>, <code>gte</code>, <code>lt</code>, <code>lte</code>, <code>contains</code>, <code>startsWith</code>, <code>orderBy</code>, <code>limit</code>, <code>select</code></td></tr>
-            <tr><td><span class="cat bg-emerald-soft">WRITE</span></td><td><code>table.update(id, patch, opts?)</code> / <code>updateMany(items)</code></td><td>แก้ไขข้อมูล รองรับ Optimistic Lock (<code>expectedVersion</code>)</td></tr>
-            <tr><td><span class="cat bg-emerald-soft">WRITE</span></td><td><code>table.upsert(row)</code></td><td>แก้ไขถ้ามี PK อยู่แล้ว หรือเพิ่มใหม่ถ้ายังไม่มี</td></tr>
-            <tr><td><span class="cat bg-pink-soft">DEL</span></td><td><code>table.delete(id)</code> / <code>deleteMany(ids)</code></td><td>Soft delete (tombstone) และอัปเดตทุก index</td></tr>
+            <tr><td><span class="cat bg-cyan-soft">READ</span></td><td><code>table.findById(id)</code> / <code>exists(id)</code> / <code>all(opts?)</code></td><td>ค้นหา O(1) ผ่าน PK, เช็กการมีอยู่ และดึงทุกแถว</td></tr>
+            <tr><td><span class="cat bg-cyan-soft">READ</span></td><td><code>table.findUnique(field, val)</code> / <code>findOne(filter)</code></td><td>ค้นหา O(1) ผ่าน Unique index หรือคืนแถวแรกที่ตรงเงื่อนไข</td></tr>
+            <tr><td><span class="cat bg-cyan-soft">READ</span></td><td><code>table.where(filter, opts?)</code> / <code>query()</code></td><td>รองรับทั้ง object filter และ chainable builder (<code>.where().whereIn().orderBy().limit().get()</code>)</td></tr>
+            <tr><td><span class="cat bg-emerald-soft">WRITE</span></td><td><code>table.update(id, patch, opts?)</code> / <code>updateMany</code> / <code>updateWhere</code></td><td>แก้ไขข้อมูล รองรับ Optimistic Lock และแก้หลายแถวตามเงื่อนไข</td></tr>
+            <tr><td><span class="cat bg-emerald-soft">WRITE</span></td><td><code>table.upsert(row)</code> / <code>upsertMany(rows)</code></td><td>แก้ไขถ้ามี PK อยู่แล้ว หรือเพิ่มใหม่ถ้ายังไม่มี (batch ในรอบเขียนเดียว)</td></tr>
+            <tr><td><span class="cat bg-pink-soft">DEL</span></td><td><code>table.delete(id)</code> / <code>deleteMany(ids)</code> / <code>deleteWhere(filter)</code> / <code>truncate()</code></td><td>Soft delete (tombstone) หรือล้างข้อมูลทั้งตาราง</td></tr>
             <tr><td><span class="cat bg-violet-soft">TX</span></td><td><code>table.buffer()</code> / <code>table.transaction(fn)</code></td><td>รวมหลายคำสั่งแล้ว commit parallel รอบเดียวแบบ Atomic</td></tr>
+            <tr><td><span class="cat bg-amber-soft">OPS</span></td><td><code>db.status()</code> / <code>getFolderUrl()</code> / <code>compactAll()</code></td><td>ตรวจสถานะ Drive API v3, ลิงก์โฟลเดอร์ DB, tombstone และ compact ทุกตาราง</td></tr>
             <tr><td><span class="cat bg-amber-soft">OPS</span></td><td><code>table.compact()</code> / <code>rebuildIndex()</code> / <code>healthCheck()</code></td><td>บำรุงรักษา เคลียร์ tombstone และตรวจสุขภาพ index</td></tr>
-            <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code> / <code>syncViewToSheet(...)</code></td><td>นำเข้าและส่งออกข้อมูลกับ Google Sheets (รองรับ version-gated view)</td></tr>
+            <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code> / <code>syncViewToSheet(...)</code> / <code>syncAllToSheet()</code></td><td>นำเข้า/ส่งออกกับ Google Sheets (ละ <code>spreadsheetId</code> ได้ใน Sheet-bound script)</td></tr>
+            <tr><td><span class="cat bg-indigo-soft">UI</span></td><td><code>db.createSheetMenu(opts?)</code></td><td>สร้างเมนู DriveDB บน Google Sheet UI สำหรับเรียกใช้ใน <code>onOpen()</code></td></tr>
           </tbody>
         </table>
       </div>

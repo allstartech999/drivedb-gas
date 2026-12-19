@@ -92,8 +92,22 @@ DriveDBInternal_.SheetBridge = (function () {
     return null;
   }
 
+  function resolveSpreadsheet_(spreadsheetId) {
+    if (spreadsheetId) {
+      return SpreadsheetApp.openById(spreadsheetId);
+    }
+    if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getActiveSpreadsheet === 'function') {
+      var active = SpreadsheetApp.getActiveSpreadsheet();
+      if (active) return active;
+    }
+    throw DriveDBInternal_.makeError(
+      DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+      'spreadsheetId is required when not running inside a Sheet-bound script'
+    );
+  }
+
   function importFromSheet(table, spreadsheetId, sheetName, options) {
-    var ss = SpreadsheetApp.openById(spreadsheetId);
+    var ss = resolveSpreadsheet_(spreadsheetId);
     var sheet = sheetName ? ss.getSheetByName(sheetName) : ss.getSheets()[0];
     if (!sheet) {
       throw DriveDBInternal_.makeError(
@@ -139,8 +153,10 @@ DriveDBInternal_.SheetBridge = (function () {
 
   function exportToSheet(table, spreadsheetId, sheetName, filter, options) {
     var opts = options || {};
+    var ss = resolveSpreadsheet_(spreadsheetId);
+    var resolvedSpreadsheetId = spreadsheetId || (typeof ss.getId === 'function' ? ss.getId() : 'active');
     var targetName = sheetName || table.name;
-    var stateKey = exportStateKey_(table.name, spreadsheetId, targetName);
+    var stateKey = exportStateKey_(table.name, resolvedSpreadsheetId, targetName);
     var prevState = readExportState_(stateKey);
     var currentVersion = getTableVersion_(table);
     var onlyIfChanged = opts.onlyIfChanged === true;
@@ -163,7 +179,6 @@ DriveDBInternal_.SheetBridge = (function () {
       }
     }
 
-    var ss = SpreadsheetApp.openById(spreadsheetId);
     var sheet = ss.getSheetByName(targetName);
     if (!sheet) {
       sheet = ss.insertSheet(targetName);

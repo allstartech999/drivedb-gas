@@ -176,6 +176,21 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
     defineTable: function (name, schema) {
       return context.defineTable(name, schema);
     },
+    defineTables: function (schemas) {
+      if (!schemas || typeof schemas !== 'object' || Array.isArray(schemas)) {
+        throw DriveDBInternal_.makeError(
+          DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+          'defineTables expects an object mapping tableName -> schema'
+        );
+      }
+      var result = {};
+      var names = Object.keys(schemas);
+      for (var i = 0; i < names.length; i++) {
+        var name = names[i];
+        result[name] = context.defineTable(name, schemas[name] || {});
+      }
+      return result;
+    },
     table: function (name) {
       if (!tableInstances[name]) {
         tableInstances[name] = DriveDBInternal_.createTable(context, name);
@@ -184,6 +199,45 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
     },
     listTables: function () {
       return Object.keys(ensureManifest_().tables);
+    },
+    syncAllToSheet: function (spreadsheetId, options) {
+      var names = Object.keys(ensureManifest_().tables);
+      var results = {};
+      for (var i = 0; i < names.length; i++) {
+        var name = names[i];
+        results[name] = dbHandle.syncViewToSheet(name, spreadsheetId, name, {}, options);
+      }
+      return results;
+    },
+    compactAll: function () {
+      var names = Object.keys(ensureManifest_().tables);
+      var results = {};
+      for (var i = 0; i < names.length; i++) {
+        var name = names[i];
+        results[name] = dbHandle.table(name).compact();
+      }
+      return results;
+    },
+    createSheetMenu: function (options) {
+      if (typeof SpreadsheetApp === 'undefined' || typeof SpreadsheetApp.getUi !== 'function') {
+        throw DriveDBInternal_.makeError(
+          DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+          'SpreadsheetApp.getUi() is not available outside a Sheet-bound script'
+        );
+      }
+      var opts = options || {};
+      var title = opts.title || 'DriveDB';
+      var handlers = opts.handlers || {};
+      var menu = SpreadsheetApp.getUi().createMenu(title);
+      menu.addItem(opts.syncLabel || 'Sync All Tables to Sheet', handlers.sync || 'drivedbSyncAll');
+      menu.addItem(opts.statusLabel || 'Database Status', handlers.status || 'drivedbShowStatus');
+      menu.addItem(opts.compactLabel || 'Compact Tables', handlers.compact || 'drivedbCompactAll');
+      if (handlers.openFolder) {
+        menu.addSeparator();
+        menu.addItem(opts.openFolderLabel || 'Open DB Folder', handlers.openFolder);
+      }
+      menu.addToUi();
+      return menu;
     },
     importFromSheet: function (tableName, spreadsheetId, sheetName, options) {
       return DriveDBInternal_.SheetBridge.importFromSheet(
@@ -211,6 +265,9 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
         options
       );
     },
+    getFolderUrl: function () {
+      return 'https://drive.google.com/drive/folders/' + rootFolderId;
+    },
     clearCache: function () {
       cache.clearRam();
     },
@@ -220,9 +277,60 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
         engineVersion: m.engineVersion,
         dbId: m.dbId,
         folderId: m.rootFolderId,
+        folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
         driver: Storage.getDriverName(),
         tables: Object.keys(m.tables),
         createdAt: m.createdAt,
+        updatedAt: m.updatedAt
+      };
+    },
+    status: function () {
+      var m = ensureManifest_();
+      var driver = Storage.getDriverName();
+      var tableNames = Object.keys(m.tables);
+      var tableStats = [];
+      var totalRows = 0;
+      var totalTombstones = 0;
+      var tips = [];
+
+      if (driver !== 'drive_v3') {
+        tips.push('Enable Advanced Drive Service (v3) under Services -> Drive API for 2x faster parallel writes.');
+      }
+
+      for (var i = 0; i < tableNames.length; i++) {
+        var name = tableNames[i];
+        var t = dbHandle.table(name);
+        var hc = t.healthCheck();
+        var rows = hc.rowCount || 0;
+        var tombs = hc.tombstones || 0;
+        totalRows += rows;
+        totalTombstones += tombs;
+        if (tombs > 0 && (rows === 0 || tombs / (rows + tombs) >= 0.2)) {
+          tips.push('Table "' + name + '" has ' + tombs + ' tombstones; consider running compact().');
+        }
+        tableStats.push({
+          name: name,
+          rowCount: rows,
+          tombstones: tombs,
+          indexedCount: hc.indexedCount || 0,
+          shards: hc.shards || 0,
+          version: hc.version || 0,
+          healthy: hc.ok === true
+        });
+      }
+
+      return {
+        engineVersion: m.engineVersion,
+        dbId: m.dbId,
+        folderId: m.rootFolderId,
+        folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
+        driver: driver,
+        driveApiV3Enabled: driver === 'drive_v3',
+        tableCount: tableNames.length,
+        totalRows: totalRows,
+        totalTombstones: totalTombstones,
+        tables: tableStats,
+        tips: tips,
         updatedAt: m.updatedAt
       };
     }

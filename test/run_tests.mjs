@@ -899,3 +899,227 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
   );
   console.log('PASS [DocumentProperties isolation + descriptive Access denied error] - passed!');
 }
+
+// Test Quick Win #1: table helpers (all, exists, upsertMany, updateWhere, deleteWhere, truncate),
+// db.getFolderUrl(), db.status(), and active-sheet defaults in SheetBridge.
+{
+  const { sandbox } = createMockEnv({ enableDriveV3: true, enableParallelFetch: true });
+  const sheetData = new Map();
+  function makeSheetObj(name) {
+    if (!sheetData.has(name)) sheetData.set(name, []);
+    return {
+      getName: () => name,
+      getDataRange: () => ({ getValues: () => sheetData.get(name) }),
+      clearContents: () => sheetData.set(name, []),
+      setFrozenRows: () => {},
+      getRange: (r, c, nr, nc) => ({
+        clearContent: () => {},
+        setValues: (vals) => {
+          sheetData.set(name, vals.map((row) => row.slice()));
+        }
+      })
+    };
+  }
+  sandbox.SpreadsheetApp = {
+    openById: () => {
+      throw new Error('openById should not be called when using active sheet default');
+    },
+    getActiveSpreadsheet: () => ({
+      getId: () => 'ACTIVE_SS_1',
+      getName: () => 'Active Sheet',
+      getSheetByName: (n) => (sheetData.has(n) ? makeSheetObj(n) : null),
+      insertSheet: (n) => makeSheetObj(n),
+      getSheets: () => [makeSheetObj('students')]
+    })
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+
+  const db = sandbox.DriveDB.connect('QuickWinDB', { atRoot: true });
+  assert.equal(db.getFolderUrl(), `https://drive.google.com/drive/folders/${db.folderId}`);
+
+  const students = db.defineTable('students', {
+    primaryKey: 'id',
+    autoId: 'seq',
+    unique: ['code'],
+    indexes: ['grade'],
+    rangeIndexes: ['score']
+  });
+
+  // upsertMany: mix of new and existing + duplicate within batch
+  const upRes = students.upsertMany([
+    { id: '1', code: '67001', name: 'Somchai', grade: 'M1', score: 80 },
+    { id: '2', code: '67002', name: 'Somsri', grade: 'M1', score: 90 },
+    { id: '1', code: '67001', name: 'Somchai Updated', grade: 'M1', score: 85 }
+  ]);
+  assert.equal(upRes.inserted.length, 2);
+  assert.equal(upRes.updated.length, 1);
+  assert.equal(upRes.count, 3);
+  assert.equal(students.findById('1').name, 'Somchai Updated');
+  assert.equal(students.exists('1'), true);
+  assert.equal(students.exists('999'), false);
+  assert.equal(students.exists(null), false);
+
+  // all()
+  const allRows = students.all({ orderBy: 'score', order: 'desc' });
+  assert.equal(allRows.length, 2);
+  assert.equal(allRows[0].name, 'Somsri');
+
+  // SheetBridge active-sheet defaults (no spreadsheetId or sheetName passed)
+  const syncRes = db.syncViewToSheet('students');
+  assert.equal(syncRes.exported, 2);
+  assert.equal(sheetData.get('students').length, 3); // header + 2 rows
+  const syncSkipped = db.syncViewToSheet('students');
+  assert.equal(syncSkipped.skipped, true);
+
+  // updateWhere
+  students.insert({ id: '3', code: '67003', name: 'Kitti', grade: 'M2', score: 70 });
+  const uwRes = students.updateWhere({ grade: 'M1' }, { grade: 'M1-A' });
+  assert.equal(uwRes.length, 2);
+  assert.equal(students.count({ grade: 'M1-A' }), 2);
+
+  // deleteWhere
+  const dwRes = students.deleteWhere({ grade: 'M2' });
+  assert.equal(dwRes.deleted, 1);
+  assert.equal(students.count(), 2);
+
+  // db.status()
+  const status = db.status();
+  assert.equal(status.folderUrl, db.getFolderUrl());
+  assert.equal(status.driveApiV3Enabled, true);
+  assert.equal(status.tableCount, 1);
+  assert.equal(status.totalRows, 2);
+  assert.equal(status.totalTombstones, 1);
+  assert.equal(status.tables[0].name, 'students');
+  assert.equal(status.tables[0].healthy, true);
+
+  // importFromSheet active-sheet default
+  students.truncate();
+  assert.equal(students.count(), 0);
+  const impRes = db.importFromSheet('students');
+  assert.equal(impRes.imported, 2);
+  assert.equal(students.count(), 2);
+
+  // truncate resets rows & tombstones
+  students.delete('1');
+  const truncRes = students.truncate();
+  assert.equal(truncRes.cleared, 1);
+  assert.equal(students.count(), 0);
+  assert.equal(students.all().length, 0);
+  assert.equal(students.healthCheck().tombstones, 0);
+  assert.equal(students.healthCheck().ok, true);
+
+  console.log('PASS [Quick Win #1: table helpers, db.status, getFolderUrl, active-sheet SheetBridge] - passed!');
+}
+
+// Test Round 2: chainable query() builder, defineTables(), syncAllToSheet(), compactAll(), createSheetMenu()
+{
+  const { sandbox } = createMockEnv({ enableDriveV3: true, enableParallelFetch: true });
+  const sheetData = new Map();
+  const menuItems = [];
+  let menuAddedToUi = false;
+  function makeSheetObj(name) {
+    if (!sheetData.has(name)) sheetData.set(name, []);
+    return {
+      getName: () => name,
+      getDataRange: () => ({ getValues: () => sheetData.get(name) }),
+      clearContents: () => sheetData.set(name, []),
+      setFrozenRows: () => {},
+      getRange: (r, c, nr, nc) => ({
+        clearContent: () => {},
+        setValues: (vals) => sheetData.set(name, vals.map((row) => row.slice()))
+      })
+    };
+  }
+  sandbox.SpreadsheetApp = {
+    getActiveSpreadsheet: () => ({
+      getId: () => 'ACTIVE_SS_2',
+      getName: () => 'Round 2 Sheet',
+      getSheetByName: (n) => (sheetData.has(n) ? makeSheetObj(n) : null),
+      insertSheet: (n) => makeSheetObj(n),
+      getSheets: () => [makeSheetObj('students')]
+    }),
+    getUi: () => ({
+      createMenu: (title) => {
+        const menu = {
+          title,
+          addItem: (label, fn) => {
+            menuItems.push({ label, fn });
+            return menu;
+          },
+          addSeparator: () => menu,
+          addToUi: () => {
+            menuAddedToUi = true;
+          }
+        };
+        return menu;
+      }
+    })
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+
+  const db = sandbox.DriveDB.connect('Round2DB', { atRoot: true });
+  const { students, teachers } = db.defineTables({
+    students: { autoId: 'seq', unique: ['code'], indexes: ['grade'], rangeIndexes: ['score'] },
+    teachers: { autoId: 'seq', unique: ['email'] }
+  });
+  assert.deepEqual(Array.from(db.listTables()).sort(), ['students', 'teachers']);
+
+  students.insertMany([
+    { code: '1', name: 'A', grade: 'M1', score: 60 },
+    { code: '2', name: 'B', grade: 'M1', score: 85 },
+    { code: '3', name: 'C', grade: 'M2', score: 92 },
+    { code: '4', name: 'D', grade: 'M3', score: 75 }
+  ]);
+  teachers.insert({ email: 't1@school.ac.th', name: 'Kru One' });
+
+  // Chainable query()
+  const qRows = students
+    .query()
+    .where('score', '>=', 70)
+    .where('score', '<=', 92)
+    .whereIn('grade', ['M1', 'M2'])
+    .orderBy('score', 'desc')
+    .select('name', 'score')
+    .get();
+  assert.deepEqual(
+    Array.from(qRows.map((r) => r.name)),
+    ['C', 'B']
+  );
+
+  const first = students.query().where('grade', 'M1').orderBy('score', 'desc').first();
+  assert.equal(first.name, 'B');
+  assert.equal(students.query().where('score', '>', 70).count(), 3);
+  assert.equal(students.query().where('grade', 'M9').first(), null);
+
+  // query().update() & query().delete()
+  const uRes = students.query().where('grade', 'M1').update({ grade: 'M1-X' });
+  assert.equal(uRes.length, 2);
+  assert.equal(students.query().where('grade', 'M1-X').count(), 2);
+
+  const dRes = students.query().where('score', '<', 70).delete();
+  assert.equal(dRes.deleted, 1);
+  assert.equal(students.count(), 3);
+
+  // syncAllToSheet()
+  const syncRes = db.syncAllToSheet();
+  assert.equal(syncRes.students.exported, 3);
+  assert.equal(syncRes.teachers.exported, 1);
+  assert.equal(sheetData.get('students').length, 4);
+  assert.equal(sheetData.get('teachers').length, 2);
+
+  // compactAll()
+  const compactRes = db.compactAll();
+  assert.equal(students.healthCheck().tombstones, 0);
+  assert.equal(compactRes.students.tombstones, 0);
+  assert.equal(compactRes.students.rowCount, 3);
+
+  // createSheetMenu()
+  db.createSheetMenu({ title: 'DB Tools', handlers: { openFolder: 'openMyDbFolder' } });
+  assert.equal(menuAddedToUi, true);
+  assert.equal(menuItems.length, 4);
+  assert.equal(menuItems[3].fn, 'openMyDbFolder');
+
+  console.log('PASS [Round 2: query() builder, defineTables, syncAllToSheet, compactAll, createSheetMenu] - passed!');
+}

@@ -2312,12 +2312,235 @@ var DriveDB = (function () {
       return meta && typeof meta.version === 'number' ? meta.version : 0;
     }
 
+    function all(options) {
+      return where({}, options);
+    }
+
+    function exists(id) {
+      if (id === undefined || id === null || String(id) === '') return false;
+      return findById(id) !== null;
+    }
+
+    function upsertMany(records) {
+      if (!Array.isArray(records)) {
+        throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany expects an array of objects');
+      }
+      if (records.length === 0) return { inserted: [], updated: [], count: 0 };
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var pk = schema.primaryKey;
+      var tx = buffer();
+      var meta = loadMeta_(false, true);
+      var indexes = loadAllIndexes_(meta, schema, true);
+      var seenInBatch = {};
+      for (var i = 0; i < records.length; i++) {
+        var rec = records[i];
+        if (!rec || typeof rec !== 'object') {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany item must be an object');
+        }
+        var rawId = rec[pk];
+        var hasId = rawId !== undefined && rawId !== null && String(rawId) !== '';
+        var idStr = hasId ? String(rawId) : null;
+        if (idStr !== null && (indexes.pk[idStr] || seenInBatch[idStr])) {
+          tx.update(idStr, rec);
+        } else {
+          tx.insert(rec);
+          if (idStr !== null) seenInBatch[idStr] = true;
+        }
+      }
+      var res = tx.commit();
+      return {
+        inserted: res.inserted,
+        updated: res.updated,
+        count: res.inserted.length + res.updated.length
+      };
+    }
+
+    function updateWhere(filter, patch) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var pk = schema.primaryKey;
+      var rows = where(filter || {}, { select: [pk] });
+      if (rows.length === 0) return [];
+      var items = new Array(rows.length);
+      for (var i = 0; i < rows.length; i++) {
+        items[i] = { id: rows[i][pk], patch: patch };
+      }
+      return updateMany(items);
+    }
+
+    function deleteWhere(filter) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var pk = schema.primaryKey;
+      var rows = where(filter || {}, { select: [pk] });
+      if (rows.length === 0) return { deleted: 0, notFound: [] };
+      var ids = new Array(rows.length);
+      for (var i = 0; i < rows.length; i++) {
+        ids[i] = rows[i][pk];
+      }
+      return deleteMany(ids);
+    }
+
+    function truncate() {
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+        var cleared = meta.rowCount || 0;
+        var shardNos = Object.keys(meta.shards || {}).sort(function (a, b) {
+          return Number(a) - Number(b);
+        });
+        for (var i = 0; i < shardNos.length; i++) {
+          var sNo = Number(shardNos[i]);
+          if (sNo > 1 && meta.shards[sNo]) {
+            Storage.trashFile(meta.shards[sNo]);
+            delete meta.shards[sNo];
+            if (meta.shardVersions) delete meta.shardVersions[sNo];
+          }
+        }
+        var emptyBundle = ensureBundleShape_({}, schema);
+        meta.activeShard = 1;
+        meta.rowCount = 0;
+        meta.tombstones = 0;
+        meta.nextSeqId = 0;
+        meta.version = (meta.version || 0) + 1;
+        var pendingWrites = [
+          prepareShardWrite_(meta, 1, []),
+          prepareBundleWrite_(meta, emptyBundle),
+          prepareMetaWrite_(meta)
+        ];
+        flushWriteBatch_(pendingWrites);
+        return { cleared: cleared };
+      });
+    }
+
+    function query() {
+      var filter = {};
+      var opts = {};
+
+      function normalizeOp_(op) {
+        switch (String(op)) {
+          case '=':
+          case '==':
+          case '===':
+          case 'eq':
+            return 'eq';
+          case '!=':
+          case '!==':
+          case '<>':
+          case 'ne':
+            return 'ne';
+          case '>':
+          case 'gt':
+            return 'gt';
+          case '>=':
+          case 'gte':
+            return 'gte';
+          case '<':
+          case 'lt':
+            return 'lt';
+          case '<=':
+          case 'lte':
+            return 'lte';
+          case 'in':
+            return 'in';
+          case 'contains':
+          case 'like':
+            return 'contains';
+          case 'startsWith':
+            return 'startsWith';
+          default:
+            throw DriveDBInternal_.makeError(
+              ERR.INVALID_ARGUMENT,
+              'Unsupported query operator: ' + op
+            );
+        }
+      }
+
+      function applyCondition_(field, op, value) {
+        var normalized = normalizeOp_(op);
+        if (normalized === 'eq' && !(filter[field] && typeof filter[field] === 'object' && !Array.isArray(filter[field]))) {
+          filter[field] = value;
+          return;
+        }
+        if (!filter[field] || typeof filter[field] !== 'object' || Array.isArray(filter[field])) {
+          var existing = filter[field];
+          filter[field] = existing !== undefined ? { eq: existing } : {};
+        }
+        filter[field][normalized] = value;
+      }
+
+      var builder = {
+        where: function (field, opOrValue, maybeValue) {
+          if (arguments.length === 2) {
+            applyCondition_(field, 'eq', opOrValue);
+          } else {
+            applyCondition_(field, opOrValue, maybeValue);
+          }
+          return builder;
+        },
+        whereIn: function (field, values) {
+          applyCondition_(field, 'in', values);
+          return builder;
+        },
+        orderBy: function (field, direction) {
+          opts.orderBy = field;
+          opts.order = direction === 'desc' ? 'desc' : 'asc';
+          return builder;
+        },
+        offset: function (n) {
+          opts.offset = n;
+          return builder;
+        },
+        limit: function (n) {
+          opts.limit = n;
+          return builder;
+        },
+        select: function (fields) {
+          if (Array.isArray(fields)) {
+            opts.select = fields.slice();
+          } else {
+            opts.select = Array.prototype.slice.call(arguments);
+          }
+          return builder;
+        },
+        get: function () {
+          return where(filter, opts);
+        },
+        all: function () {
+          return where(filter, opts);
+        },
+        first: function () {
+          var firstOpts = DriveDBInternal_.clone(opts);
+          firstOpts.limit = 1;
+          var rows = where(filter, firstOpts);
+          return rows.length > 0 ? rows[0] : null;
+        },
+        count: function () {
+          return count(filter);
+        },
+        update: function (patch) {
+          return updateWhere(filter, patch);
+        },
+        delete: function () {
+          return deleteWhere(filter);
+        }
+      };
+
+      return builder;
+    }
+
     return {
       name: tableName,
       getVersion: getVersion,
+      all: all,
+      exists: exists,
+      query: query,
       insert: insert,
       insertMany: insertMany,
       upsert: upsert,
+      upsertMany: upsertMany,
       findById: findById,
       findUnique: findUnique,
       findOne: findOne,
@@ -2325,8 +2548,11 @@ var DriveDB = (function () {
       count: count,
       update: update,
       updateMany: updateMany,
+      updateWhere: updateWhere,
       delete: remove,
       deleteMany: deleteMany,
+      deleteWhere: deleteWhere,
+      truncate: truncate,
       buffer: buffer,
       transaction: transaction,
       rebuildIndex: rebuildIndex,
@@ -2430,8 +2656,22 @@ var DriveDB = (function () {
       return null;
     }
 
+    function resolveSpreadsheet_(spreadsheetId) {
+      if (spreadsheetId) {
+        return SpreadsheetApp.openById(spreadsheetId);
+      }
+      if (typeof SpreadsheetApp !== 'undefined' && typeof SpreadsheetApp.getActiveSpreadsheet === 'function') {
+        var active = SpreadsheetApp.getActiveSpreadsheet();
+        if (active) return active;
+      }
+      throw DriveDBInternal_.makeError(
+        DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+        'spreadsheetId is required when not running inside a Sheet-bound script'
+      );
+    }
+
     function importFromSheet(table, spreadsheetId, sheetName, options) {
-      var ss = SpreadsheetApp.openById(spreadsheetId);
+      var ss = resolveSpreadsheet_(spreadsheetId);
       var sheet = sheetName ? ss.getSheetByName(sheetName) : ss.getSheets()[0];
       if (!sheet) {
         throw DriveDBInternal_.makeError(
@@ -2477,8 +2717,10 @@ var DriveDB = (function () {
 
     function exportToSheet(table, spreadsheetId, sheetName, filter, options) {
       var opts = options || {};
+      var ss = resolveSpreadsheet_(spreadsheetId);
+      var resolvedSpreadsheetId = spreadsheetId || (typeof ss.getId === 'function' ? ss.getId() : 'active');
       var targetName = sheetName || table.name;
-      var stateKey = exportStateKey_(table.name, spreadsheetId, targetName);
+      var stateKey = exportStateKey_(table.name, resolvedSpreadsheetId, targetName);
       var prevState = readExportState_(stateKey);
       var currentVersion = getTableVersion_(table);
       var onlyIfChanged = opts.onlyIfChanged === true;
@@ -2501,7 +2743,6 @@ var DriveDB = (function () {
         }
       }
 
-      var ss = SpreadsheetApp.openById(spreadsheetId);
       var sheet = ss.getSheetByName(targetName);
       if (!sheet) {
         sheet = ss.insertSheet(targetName);
@@ -2774,6 +3015,21 @@ var DriveDB = (function () {
       defineTable: function (name, schema) {
         return context.defineTable(name, schema);
       },
+      defineTables: function (schemas) {
+        if (!schemas || typeof schemas !== 'object' || Array.isArray(schemas)) {
+          throw DriveDBInternal_.makeError(
+            DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+            'defineTables expects an object mapping tableName -> schema'
+          );
+        }
+        var result = {};
+        var names = Object.keys(schemas);
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          result[name] = context.defineTable(name, schemas[name] || {});
+        }
+        return result;
+      },
       table: function (name) {
         if (!tableInstances[name]) {
           tableInstances[name] = DriveDBInternal_.createTable(context, name);
@@ -2782,6 +3038,45 @@ var DriveDB = (function () {
       },
       listTables: function () {
         return Object.keys(ensureManifest_().tables);
+      },
+      syncAllToSheet: function (spreadsheetId, options) {
+        var names = Object.keys(ensureManifest_().tables);
+        var results = {};
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          results[name] = dbHandle.syncViewToSheet(name, spreadsheetId, name, {}, options);
+        }
+        return results;
+      },
+      compactAll: function () {
+        var names = Object.keys(ensureManifest_().tables);
+        var results = {};
+        for (var i = 0; i < names.length; i++) {
+          var name = names[i];
+          results[name] = dbHandle.table(name).compact();
+        }
+        return results;
+      },
+      createSheetMenu: function (options) {
+        if (typeof SpreadsheetApp === 'undefined' || typeof SpreadsheetApp.getUi !== 'function') {
+          throw DriveDBInternal_.makeError(
+            DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+            'SpreadsheetApp.getUi() is not available outside a Sheet-bound script'
+          );
+        }
+        var opts = options || {};
+        var title = opts.title || 'DriveDB';
+        var handlers = opts.handlers || {};
+        var menu = SpreadsheetApp.getUi().createMenu(title);
+        menu.addItem(opts.syncLabel || 'Sync All Tables to Sheet', handlers.sync || 'drivedbSyncAll');
+        menu.addItem(opts.statusLabel || 'Database Status', handlers.status || 'drivedbShowStatus');
+        menu.addItem(opts.compactLabel || 'Compact Tables', handlers.compact || 'drivedbCompactAll');
+        if (handlers.openFolder) {
+          menu.addSeparator();
+          menu.addItem(opts.openFolderLabel || 'Open DB Folder', handlers.openFolder);
+        }
+        menu.addToUi();
+        return menu;
       },
       importFromSheet: function (tableName, spreadsheetId, sheetName, options) {
         return DriveDBInternal_.SheetBridge.importFromSheet(
@@ -2809,6 +3104,9 @@ var DriveDB = (function () {
           options
         );
       },
+      getFolderUrl: function () {
+        return 'https://drive.google.com/drive/folders/' + rootFolderId;
+      },
       clearCache: function () {
         cache.clearRam();
       },
@@ -2818,9 +3116,60 @@ var DriveDB = (function () {
           engineVersion: m.engineVersion,
           dbId: m.dbId,
           folderId: m.rootFolderId,
+          folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
           driver: Storage.getDriverName(),
           tables: Object.keys(m.tables),
           createdAt: m.createdAt,
+          updatedAt: m.updatedAt
+        };
+      },
+      status: function () {
+        var m = ensureManifest_();
+        var driver = Storage.getDriverName();
+        var tableNames = Object.keys(m.tables);
+        var tableStats = [];
+        var totalRows = 0;
+        var totalTombstones = 0;
+        var tips = [];
+
+        if (driver !== 'drive_v3') {
+          tips.push('Enable Advanced Drive Service (v3) under Services -> Drive API for 2x faster parallel writes.');
+        }
+
+        for (var i = 0; i < tableNames.length; i++) {
+          var name = tableNames[i];
+          var t = dbHandle.table(name);
+          var hc = t.healthCheck();
+          var rows = hc.rowCount || 0;
+          var tombs = hc.tombstones || 0;
+          totalRows += rows;
+          totalTombstones += tombs;
+          if (tombs > 0 && (rows === 0 || tombs / (rows + tombs) >= 0.2)) {
+            tips.push('Table "' + name + '" has ' + tombs + ' tombstones; consider running compact().');
+          }
+          tableStats.push({
+            name: name,
+            rowCount: rows,
+            tombstones: tombs,
+            indexedCount: hc.indexedCount || 0,
+            shards: hc.shards || 0,
+            version: hc.version || 0,
+            healthy: hc.ok === true
+          });
+        }
+
+        return {
+          engineVersion: m.engineVersion,
+          dbId: m.dbId,
+          folderId: m.rootFolderId,
+          folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
+          driver: driver,
+          driveApiV3Enabled: driver === 'drive_v3',
+          tableCount: tableNames.length,
+          totalRows: totalRows,
+          totalTombstones: totalTombstones,
+          tables: tableStats,
+          tips: tips,
           updatedAt: m.updatedAt
         };
       }

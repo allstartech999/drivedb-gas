@@ -1348,12 +1348,235 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     return meta && typeof meta.version === 'number' ? meta.version : 0;
   }
 
+  function all(options) {
+    return where({}, options);
+  }
+
+  function exists(id) {
+    if (id === undefined || id === null || String(id) === '') return false;
+    return findById(id) !== null;
+  }
+
+  function upsertMany(records) {
+    if (!Array.isArray(records)) {
+      throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany expects an array of objects');
+    }
+    if (records.length === 0) return { inserted: [], updated: [], count: 0 };
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var pk = schema.primaryKey;
+    var tx = buffer();
+    var meta = loadMeta_(false, true);
+    var indexes = loadAllIndexes_(meta, schema, true);
+    var seenInBatch = {};
+    for (var i = 0; i < records.length; i++) {
+      var rec = records[i];
+      if (!rec || typeof rec !== 'object') {
+        throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany item must be an object');
+      }
+      var rawId = rec[pk];
+      var hasId = rawId !== undefined && rawId !== null && String(rawId) !== '';
+      var idStr = hasId ? String(rawId) : null;
+      if (idStr !== null && (indexes.pk[idStr] || seenInBatch[idStr])) {
+        tx.update(idStr, rec);
+      } else {
+        tx.insert(rec);
+        if (idStr !== null) seenInBatch[idStr] = true;
+      }
+    }
+    var res = tx.commit();
+    return {
+      inserted: res.inserted,
+      updated: res.updated,
+      count: res.inserted.length + res.updated.length
+    };
+  }
+
+  function updateWhere(filter, patch) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var pk = schema.primaryKey;
+    var rows = where(filter || {}, { select: [pk] });
+    if (rows.length === 0) return [];
+    var items = new Array(rows.length);
+    for (var i = 0; i < rows.length; i++) {
+      items[i] = { id: rows[i][pk], patch: patch };
+    }
+    return updateMany(items);
+  }
+
+  function deleteWhere(filter) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var pk = schema.primaryKey;
+    var rows = where(filter || {}, { select: [pk] });
+    if (rows.length === 0) return { deleted: 0, notFound: [] };
+    var ids = new Array(rows.length);
+    for (var i = 0; i < rows.length; i++) {
+      ids[i] = rows[i][pk];
+    }
+    return deleteMany(ids);
+  }
+
+  function truncate() {
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+      var cleared = meta.rowCount || 0;
+      var shardNos = Object.keys(meta.shards || {}).sort(function (a, b) {
+        return Number(a) - Number(b);
+      });
+      for (var i = 0; i < shardNos.length; i++) {
+        var sNo = Number(shardNos[i]);
+        if (sNo > 1 && meta.shards[sNo]) {
+          Storage.trashFile(meta.shards[sNo]);
+          delete meta.shards[sNo];
+          if (meta.shardVersions) delete meta.shardVersions[sNo];
+        }
+      }
+      var emptyBundle = ensureBundleShape_({}, schema);
+      meta.activeShard = 1;
+      meta.rowCount = 0;
+      meta.tombstones = 0;
+      meta.nextSeqId = 0;
+      meta.version = (meta.version || 0) + 1;
+      var pendingWrites = [
+        prepareShardWrite_(meta, 1, []),
+        prepareBundleWrite_(meta, emptyBundle),
+        prepareMetaWrite_(meta)
+      ];
+      flushWriteBatch_(pendingWrites);
+      return { cleared: cleared };
+    });
+  }
+
+  function query() {
+    var filter = {};
+    var opts = {};
+
+    function normalizeOp_(op) {
+      switch (String(op)) {
+        case '=':
+        case '==':
+        case '===':
+        case 'eq':
+          return 'eq';
+        case '!=':
+        case '!==':
+        case '<>':
+        case 'ne':
+          return 'ne';
+        case '>':
+        case 'gt':
+          return 'gt';
+        case '>=':
+        case 'gte':
+          return 'gte';
+        case '<':
+        case 'lt':
+          return 'lt';
+        case '<=':
+        case 'lte':
+          return 'lte';
+        case 'in':
+          return 'in';
+        case 'contains':
+        case 'like':
+          return 'contains';
+        case 'startsWith':
+          return 'startsWith';
+        default:
+          throw DriveDBInternal_.makeError(
+            ERR.INVALID_ARGUMENT,
+            'Unsupported query operator: ' + op
+          );
+      }
+    }
+
+    function applyCondition_(field, op, value) {
+      var normalized = normalizeOp_(op);
+      if (normalized === 'eq' && !(filter[field] && typeof filter[field] === 'object' && !Array.isArray(filter[field]))) {
+        filter[field] = value;
+        return;
+      }
+      if (!filter[field] || typeof filter[field] !== 'object' || Array.isArray(filter[field])) {
+        var existing = filter[field];
+        filter[field] = existing !== undefined ? { eq: existing } : {};
+      }
+      filter[field][normalized] = value;
+    }
+
+    var builder = {
+      where: function (field, opOrValue, maybeValue) {
+        if (arguments.length === 2) {
+          applyCondition_(field, 'eq', opOrValue);
+        } else {
+          applyCondition_(field, opOrValue, maybeValue);
+        }
+        return builder;
+      },
+      whereIn: function (field, values) {
+        applyCondition_(field, 'in', values);
+        return builder;
+      },
+      orderBy: function (field, direction) {
+        opts.orderBy = field;
+        opts.order = direction === 'desc' ? 'desc' : 'asc';
+        return builder;
+      },
+      offset: function (n) {
+        opts.offset = n;
+        return builder;
+      },
+      limit: function (n) {
+        opts.limit = n;
+        return builder;
+      },
+      select: function (fields) {
+        if (Array.isArray(fields)) {
+          opts.select = fields.slice();
+        } else {
+          opts.select = Array.prototype.slice.call(arguments);
+        }
+        return builder;
+      },
+      get: function () {
+        return where(filter, opts);
+      },
+      all: function () {
+        return where(filter, opts);
+      },
+      first: function () {
+        var firstOpts = DriveDBInternal_.clone(opts);
+        firstOpts.limit = 1;
+        var rows = where(filter, firstOpts);
+        return rows.length > 0 ? rows[0] : null;
+      },
+      count: function () {
+        return count(filter);
+      },
+      update: function (patch) {
+        return updateWhere(filter, patch);
+      },
+      delete: function () {
+        return deleteWhere(filter);
+      }
+    };
+
+    return builder;
+  }
+
   return {
     name: tableName,
     getVersion: getVersion,
+    all: all,
+    exists: exists,
+    query: query,
     insert: insert,
     insertMany: insertMany,
     upsert: upsert,
+    upsertMany: upsertMany,
     findById: findById,
     findUnique: findUnique,
     findOne: findOne,
@@ -1361,8 +1584,11 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     count: count,
     update: update,
     updateMany: updateMany,
+    updateWhere: updateWhere,
     delete: remove,
     deleteMany: deleteMany,
+    deleteWhere: deleteWhere,
+    truncate: truncate,
     buffer: buffer,
     transaction: transaction,
     rebuildIndex: rebuildIndex,
