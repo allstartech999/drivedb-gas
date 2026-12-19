@@ -1,0 +1,358 @@
+/**
+ * DriveDB - Public API (Factory Style for GAS Library + Single-File Drop-in)
+ *
+ * Usage (Library or Single-File):
+ *   const db = DriveDB.connect();              // auto-creates & remembers folder
+ *   const db = DriveDB.create('SchoolDB');     // creates new DB folder
+ *   const db = DriveDB.openById(FOLDER_ID);    // connects to existing DB folder
+ */
+
+DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
+  var Storage = DriveDBInternal_.Storage;
+  var opts = options || {};
+  var manifestFileId = null;
+  var manifestCache = null;
+
+  function ensureManifest_() {
+    if (manifestCache) return manifestCache;
+    var existing = Storage.findFileByName(DriveDBInternal_.MANIFEST_FILE, rootFolderId);
+    if (existing) {
+      manifestFileId = existing.id;
+      manifestCache = Storage.readJsonFile(existing.id);
+      return manifestCache;
+    }
+    var tablesFolder = Storage.findFolderByName(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
+    if (!tablesFolder) {
+      tablesFolder = Storage.createFolder(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
+    }
+    var manifest = {
+      engineVersion: DriveDBInternal_.ENGINE_VERSION,
+      dbId: DriveDBInternal_.uuid().slice(0, 8),
+      rootFolderId: rootFolderId,
+      tablesFolderId: tablesFolder.id,
+      createdAt: DriveDBInternal_.nowIso(),
+      updatedAt: DriveDBInternal_.nowIso(),
+      tables: {}
+    };
+    var created = Storage.createJsonFile(DriveDBInternal_.MANIFEST_FILE, rootFolderId, manifest);
+    manifestFileId = created.id;
+    manifestCache = manifest;
+    return manifestCache;
+  }
+
+  function saveManifest_() {
+    manifestCache.updatedAt = DriveDBInternal_.nowIso();
+    Storage.writeJsonFile(manifestFileId, manifestCache);
+  }
+
+  var initialManifest = ensureManifest_();
+  var cache = DriveDBInternal_.createCache(initialManifest.dbId, opts.cache !== false);
+  var tableInstances = {};
+
+  var context = {
+    rootFolderId: rootFolderId,
+    options: opts,
+    cache: cache,
+    getManifest: function () {
+      return ensureManifest_();
+    },
+    defineTable: function (name, schema) {
+      var manifest = ensureManifest_();
+      if (manifest.tables[name]) {
+        // Schema evolution: merge new indexes/fields without losing existing data
+        var current = manifest.tables[name].schema || {};
+        var merged = DriveDBInternal_.clone(current);
+        var next = schema || {};
+        if (next.primaryKey) merged.primaryKey = next.primaryKey;
+        if (next.autoId) merged.autoId = next.autoId;
+        if (next.shardSize) merged.shardSize = next.shardSize;
+        if (next.timestamps !== undefined) merged.timestamps = next.timestamps;
+        if (next.defaults) merged.defaults = next.defaults;
+        if (next.required) merged.required = next.required;
+        var needsRebuild = false;
+
+        ['unique', 'indexes', 'rangeIndexes'].forEach(function (k) {
+          if (next[k]) {
+            var existingList = merged[k] || [];
+            next[k].forEach(function (field) {
+              if (existingList.indexOf(field) === -1) {
+                existingList.push(field);
+                needsRebuild = true;
+              }
+            });
+            merged[k] = existingList;
+          }
+        });
+
+        manifest.tables[name].schema = merged;
+        manifest.tables[name].schemaVersion = (manifest.tables[name].schemaVersion || 1) + (needsRebuild ? 1 : 0);
+        saveManifest_();
+        if (needsRebuild) {
+          var t = DriveDBInternal_.createTable(context, name);
+          t.rebuildIndex();
+        }
+        return dbHandle.table(name);
+      }
+
+      var tableFolder = Storage.createFolder(name, manifest.tablesFolderId);
+      var meta = {
+        table: name,
+        schemaVersion: 1,
+        version: 1,
+        activeShard: 1,
+        rowCount: 0,
+        tombstones: 0,
+        nextSeqId: 0,
+        shards: {},
+        shardVersions: {},
+        indexFiles: {},
+        createdAt: DriveDBInternal_.nowIso(),
+        updatedAt: DriveDBInternal_.nowIso()
+      };
+      var metaFile = Storage.createJsonFile('_meta.json', tableFolder.id, meta);
+      var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
+        pk: {},
+        unique: {},
+        inverted: {},
+        range: {}
+      });
+      meta.indexFiles.bundle = bundleFile.id;
+      meta.indexVersions = { bundle: 1 };
+      Storage.writeJsonFile(metaFile.id, meta);
+
+      manifest.tables[name] = {
+        folderId: tableFolder.id,
+        metaFileId: metaFile.id,
+        schemaVersion: 1,
+        schema: DriveDBInternal_.clone(schema || {})
+      };
+      saveManifest_();
+      return dbHandle.table(name);
+    }
+  };
+
+  var dbHandle = {
+    id: initialManifest.dbId,
+    folderId: rootFolderId,
+    driver: Storage.getDriverName(),
+    defineTable: function (name, schema) {
+      return context.defineTable(name, schema);
+    },
+    table: function (name) {
+      if (!tableInstances[name]) {
+        tableInstances[name] = DriveDBInternal_.createTable(context, name);
+      }
+      return tableInstances[name];
+    },
+    listTables: function () {
+      return Object.keys(ensureManifest_().tables);
+    },
+    importFromSheet: function (tableName, spreadsheetId, sheetName, options) {
+      return DriveDBInternal_.SheetBridge.importFromSheet(
+        dbHandle.table(tableName),
+        spreadsheetId,
+        sheetName,
+        options
+      );
+    },
+    exportToSheet: function (tableName, spreadsheetId, sheetName, filter, options) {
+      return DriveDBInternal_.SheetBridge.exportToSheet(
+        dbHandle.table(tableName),
+        spreadsheetId,
+        sheetName,
+        filter,
+        options
+      );
+    },
+    clearCache: function () {
+      cache.clearRam();
+    },
+    info: function () {
+      var m = ensureManifest_();
+      return {
+        engineVersion: m.engineVersion,
+        dbId: m.dbId,
+        folderId: m.rootFolderId,
+        driver: Storage.getDriverName(),
+        tables: Object.keys(m.tables),
+        createdAt: m.createdAt,
+        updatedAt: m.updatedAt
+      };
+    }
+  };
+
+  return dbHandle;
+};
+
+/**
+ * Create a new DriveDB database folder in Google Drive.
+ * @param {string} name Database folder name
+ * @param {string=} parentFolderId Optional parent Google Drive folder ID
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+ * @returns {Object} DriveDB instance
+ */
+function create(name, parentFolderId, options) {
+  var dbName = name || DriveDBInternal_.DEFAULT_DB_NAME;
+  var folder = DriveDBInternal_.Storage.createFolder(dbName, parentFolderId);
+  return DriveDBInternal_.buildDbHandle_(folder.id, options);
+}
+
+/**
+ * Extract a Google Drive folder ID from a Drive folder URL.
+ * Supports:
+ *   - https://drive.google.com/drive/folders/<ID>
+ *   - https://drive.google.com/drive/u/0/folders/<ID>?usp=sharing
+ *   - https://drive.google.com/open?id=<ID>
+ * @param {string} input
+ * @returns {string|null}
+ */
+DriveDBInternal_.extractFolderId_ = function (input) {
+  if (typeof input !== 'string') return null;
+  var str = input.trim();
+  if (!/^https?:\/\//i.test(str)) return null;
+  var m = str.match(/\/folders\/([A-Za-z0-9_-]+)/);
+  if (m && m[1]) return m[1];
+  m = str.match(/[?&]id=([A-Za-z0-9_-]+)/);
+  if (m && m[1]) return m[1];
+  return null;
+};
+
+/**
+ * Heuristic check for whether a string looks like a raw Google Drive folder ID.
+ * @param {string} input
+ * @returns {boolean}
+ */
+DriveDBInternal_.looksLikeFolderId_ = function (input) {
+  if (typeof input !== 'string') return false;
+  var str = input.trim();
+  return /^[A-Za-z0-9_-]{25,}$/.test(str);
+};
+
+/**
+ * Open an existing DriveDB database by its root Google Drive folder ID or folder URL.
+ * Auto-initializes manifest.json if the folder is empty.
+ * @param {string} folderIdOrUrl Root Google Drive folder ID or full folder URL
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+ * @returns {Object} DriveDB instance
+ */
+function openById(folderIdOrUrl, options) {
+  if (!folderIdOrUrl) {
+    throw DriveDBInternal_.makeError(
+      DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+      'folderId is required for openById()'
+    );
+  }
+  var raw = String(folderIdOrUrl).trim();
+  var resolvedId = DriveDBInternal_.extractFolderId_(raw) || raw;
+  return DriveDBInternal_.buildDbHandle_(resolvedId, options);
+}
+
+/**
+ * Find or create a DriveDB folder by name (optionally inside a parent folder)
+ * and remember its folder ID in Script Properties.
+ * @param {string} name Database folder name
+ * @param {string=} parentFolderId Optional parent Google Drive folder ID or URL
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+ * @returns {Object} DriveDB instance
+ */
+function connectByName(name, parentFolderId, options) {
+  var dbName = String(name || DriveDBInternal_.DEFAULT_DB_NAME).trim();
+  var parentId = parentFolderId
+    ? DriveDBInternal_.extractFolderId_(String(parentFolderId).trim()) || String(parentFolderId).trim()
+    : null;
+  var propKey =
+    dbName === DriveDBInternal_.DEFAULT_DB_NAME && !parentId
+      ? DriveDBInternal_.DEFAULT_PROP_KEY
+      : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + (parentId || 'root') + ':' + dbName;
+
+  var props =
+    typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties
+      ? PropertiesService.getScriptProperties()
+      : null;
+
+  if (props) {
+    var savedId = props.getProperty(propKey);
+    if (savedId) {
+      return openById(savedId, options);
+    }
+  }
+
+  var existing = DriveDBInternal_.Storage.findFolderByName(dbName, parentId);
+  var db = existing
+    ? openById(existing.id, options)
+    : create(dbName, parentId, options);
+
+  if (props) {
+    props.setProperty(propKey, db.folderId);
+  }
+  return db;
+}
+
+/**
+ * Connect to a DriveDB folder placed right next to the currently bound Google Sheet.
+ * @param {string=} name Optional DB folder name (defaults to "<Sheet Name> - DB")
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+ * @returns {Object} DriveDB instance
+ */
+function connectBesideSheet(name, options) {
+  if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getActiveSpreadsheet) {
+    throw DriveDBInternal_.makeError(
+      DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+      'SpreadsheetApp is not available for connectBesideSheet()'
+    );
+  }
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) {
+    throw DriveDBInternal_.makeError(
+      DriveDBInternal_.ERROR_CODES.NOT_FOUND,
+      'No active spreadsheet found. connectBesideSheet() must be run from a Sheet-bound script.'
+    );
+  }
+  var parentId = DriveDBInternal_.Storage.getFileParentId(ss.getId());
+  var dbName = name ? String(name).trim() : ss.getName() + ' - DB';
+  return connectByName(dbName, parentId, options);
+}
+
+/**
+ * Smart Zero-Config connect:
+ *   - connect()                 -> finds/creates default "DriveDB" folder & remembers it
+ *   - connect(folderUrl)        -> extracts folder ID from Drive URL & opens it
+ *   - connect(folderId)         -> opens existing folder ID directly (25+ chars)
+ *   - connect('SchoolDB')       -> finds/creates folder named "SchoolDB" & remembers it
+ * @param {string=} target Optional folder ID, Drive folder URL, or DB folder name
+ * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000, byName: false })
+ * @returns {Object} DriveDB instance
+ */
+function connect(target, options) {
+  if (!target) {
+    return connectByName(DriveDBInternal_.DEFAULT_DB_NAME, null, options);
+  }
+  var str = String(target).trim();
+  if (options && options.byName === true) {
+    return connectByName(str, options.parentFolderId || null, options);
+  }
+  var urlId = DriveDBInternal_.extractFolderId_(str);
+  if (urlId) {
+    return openById(urlId, options);
+  }
+  if (DriveDBInternal_.looksLikeFolderId_(str)) {
+    return openById(str, options);
+  }
+  return connectByName(str, options && options.parentFolderId ? options.parentFolderId : null, options);
+}
+
+/**
+ * Get DriveDB engine version.
+ * @returns {string}
+ */
+function version() {
+  return DriveDBInternal_.ENGINE_VERSION;
+}
+
+/**
+ * Get standard DriveDB error codes.
+ * @returns {Object}
+ */
+function getErrorCodes() {
+  return DriveDBInternal_.clone(DriveDBInternal_.ERROR_CODES);
+}

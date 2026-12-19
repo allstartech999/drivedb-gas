@@ -1,0 +1,185 @@
+/**
+ * DriveDB - StorageAdapter
+ * Automatically uses Advanced Drive Service v3 (fast) when enabled,
+ * and falls back seamlessly to DriveApp when not enabled.
+ */
+var DriveDBInternal_ = DriveDBInternal_ || {};
+
+DriveDBInternal_.Storage = (function () {
+  function hasDriveV3_() {
+    return (
+      typeof Drive !== 'undefined' &&
+      Drive &&
+      Drive.Files &&
+      typeof Drive.Files.get === 'function' &&
+      typeof Drive.Files.create === 'function' &&
+      typeof Drive.Files.update === 'function'
+    );
+  }
+
+  function createFolder(name, parentFolderId) {
+    if (hasDriveV3_()) {
+      var meta = {
+        name: name,
+        mimeType: 'application/vnd.google-apps.folder'
+      };
+      if (parentFolderId) {
+        meta.parents = [parentFolderId];
+      }
+      var res = Drive.Files.create(meta, null, { fields: 'id,name' });
+      return { id: res.id, name: res.name };
+    }
+    var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+    var folder = parent.createFolder(name);
+    return { id: folder.getId(), name: folder.getName() };
+  }
+
+  function findFolderByName(name, parentFolderId) {
+    var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    if (hasDriveV3_()) {
+      var q =
+        "name = '" +
+        escaped +
+        "' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+      if (parentFolderId) {
+        q += " and '" + parentFolderId + "' in parents";
+      }
+      var res = Drive.Files.list({
+        q: q,
+        pageSize: 5,
+        fields: 'files(id,name)'
+      });
+      if (res && res.files && res.files.length > 0) {
+        return { id: res.files[0].id, name: res.files[0].name };
+      }
+      return null;
+    }
+    var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+    var it = parent.getFoldersByName(name);
+    if (it.hasNext()) {
+      var f = it.next();
+      return { id: f.getId(), name: f.getName() };
+    }
+    return null;
+  }
+
+  function findFileByName(name, parentFolderId) {
+    var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    if (hasDriveV3_()) {
+      var q = "name = '" + escaped + "' and trashed = false";
+      if (parentFolderId) {
+        q += " and '" + parentFolderId + "' in parents";
+      }
+      var res = Drive.Files.list({
+        q: q,
+        pageSize: 5,
+        fields: 'files(id,name)'
+      });
+      if (res && res.files && res.files.length > 0) {
+        return { id: res.files[0].id, name: res.files[0].name };
+      }
+      return null;
+    }
+    var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+    var it = parent.getFilesByName(name);
+    if (it.hasNext()) {
+      var f = it.next();
+      return { id: f.getId(), name: f.getName() };
+    }
+    return null;
+  }
+
+  function createJsonFile(name, parentFolderId, data) {
+    var text = JSON.stringify(data);
+    if (hasDriveV3_()) {
+      var blob = Utilities.newBlob(text, 'application/json', name);
+      var meta = { name: name, mimeType: 'application/json' };
+      if (parentFolderId) {
+        meta.parents = [parentFolderId];
+      }
+      var created = Drive.Files.create(meta, blob, { fields: 'id,name' });
+      return { id: created.id, name: created.name };
+    }
+    var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+    var file = parent.createFile(name, text, MimeType.PLAIN_TEXT);
+    return { id: file.getId(), name: file.getName() };
+  }
+
+  function readJsonFile(fileId) {
+    if (hasDriveV3_()) {
+      try {
+        var content = Drive.Files.get(fileId, { alt: 'media' });
+        if (typeof content === 'string') {
+          return JSON.parse(content);
+        }
+        if (content && typeof content.getDataAsString === 'function') {
+          return JSON.parse(content.getDataAsString());
+        }
+        // Some GAS Drive v3 wrappers already parse JSON responses into objects
+        if (content && typeof content === 'object') {
+          return DriveDBInternal_.clone(content);
+        }
+      } catch (err) {
+        // GAS Advanced Drive v3 throws HttpResponseException with Response Code: 200
+        // when alt=media returns a top-level JSON array (e.g. shards, range indexes).
+        var msg = err && err.message ? String(err.message) : '';
+        if (msg.indexOf('Response Code: 200') === -1) {
+          throw err;
+        }
+      }
+      return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+    }
+    var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
+    return JSON.parse(text);
+  }
+
+  function writeJsonFile(fileId, data) {
+    var text = JSON.stringify(data);
+    if (hasDriveV3_()) {
+      var blob = Utilities.newBlob(text, 'application/json');
+      Drive.Files.update({}, fileId, blob, { fields: 'id' });
+      return;
+    }
+    DriveApp.getFileById(fileId).setContent(text);
+  }
+
+  function trashFile(fileId) {
+    if (hasDriveV3_()) {
+      Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
+      return;
+    }
+    DriveApp.getFileById(fileId).setTrashed(true);
+  }
+
+  function getFileParentId(fileId) {
+    if (hasDriveV3_()) {
+      var res = Drive.Files.get(fileId, { fields: 'parents' });
+      if (res && res.parents && res.parents.length > 0) {
+        return res.parents[0];
+      }
+      return null;
+    }
+    var file = DriveApp.getFileById(fileId);
+    var parents = file.getParents();
+    if (parents.hasNext()) {
+      return parents.next().getId();
+    }
+    return null;
+  }
+
+  function getDriverName() {
+    return hasDriveV3_() ? 'drive_v3' : 'drive_app';
+  }
+
+  return {
+    createFolder: createFolder,
+    findFolderByName: findFolderByName,
+    findFileByName: findFileByName,
+    createJsonFile: createJsonFile,
+    readJsonFile: readJsonFile,
+    writeJsonFile: writeJsonFile,
+    trashFile: trashFile,
+    getFileParentId: getFileParentId,
+    getDriverName: getDriverName
+  };
+})();

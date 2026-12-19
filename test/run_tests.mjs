@@ -1,0 +1,316 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const bundlePath = path.join(__dirname, '..', 'dist', 'DriveDB.gs');
+const bundleCode = fs.readFileSync(bundlePath, 'utf8');
+
+function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false } = {}) {
+  let seq = 1;
+  const folders = new Map();
+  const files = new Map();
+  const props = new Map();
+  const cacheMap = new Map();
+
+  const rootId = 'ROOT';
+  folders.set(rootId, { id: rootId, name: 'My Drive', parentId: null, trashed: false });
+
+  function iter(arr) {
+    let i = 0;
+    return {
+      hasNext: () => i < arr.length,
+      next: () => arr[i++]
+    };
+  }
+
+  function makeFolderObj(id) {
+    return {
+      getId: () => id,
+      getName: () => folders.get(id).name,
+      createFolder: (name) => {
+        const nid = 'fld_' + seq++;
+        folders.set(nid, { id: nid, name, parentId: id, trashed: false });
+        return makeFolderObj(nid);
+      },
+      getFoldersByName: (name) => {
+        const matches = [...folders.values()]
+          .filter((f) => f.parentId === id && f.name === name && !f.trashed)
+          .map((f) => makeFolderObj(f.id));
+        return iter(matches);
+      },
+      createFile: (name, content) => {
+        const nid = 'fil_' + seq++;
+        files.set(nid, { id: nid, name, parentId: id, content: String(content), trashed: false });
+        return makeFileObj(nid);
+      },
+      getFilesByName: (name) => {
+        const matches = [...files.values()]
+          .filter((f) => f.parentId === id && f.name === name && !f.trashed)
+          .map((f) => makeFileObj(f.id));
+        return iter(matches);
+      }
+    };
+  }
+
+  function makeFileObj(id) {
+    return {
+      getId: () => id,
+      getName: () => files.get(id).name,
+      getBlob: () => ({
+        getDataAsString: () => files.get(id).content,
+        getBytes: () => Buffer.from(files.get(id).content, 'utf8')
+      }),
+      setContent: (txt) => {
+        files.get(id).content = String(txt);
+      },
+      setTrashed: (flag) => {
+        files.get(id).trashed = Boolean(flag);
+      }
+    };
+  }
+
+  const sandbox = {
+    console,
+    Date,
+    JSON,
+    Math,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Error,
+    RegExp,
+    parseInt,
+    MimeType: { PLAIN_TEXT: 'text/plain' },
+    Utilities: {
+      newBlob: (str) => ({
+        getDataAsString: () => String(str),
+        getBytes: () => Buffer.from(String(str), 'utf8')
+      }),
+      getUuid: () => 'uuid-' + seq++
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperty: (k) => (props.has(k) ? props.get(k) : null),
+        setProperty: (k, v) => props.set(k, String(v))
+      })
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (k) => (cacheMap.has(k) ? cacheMap.get(k) : null),
+        getAll: (keys) => {
+          const out = {};
+          for (const k of keys) {
+            if (cacheMap.has(k)) out[k] = cacheMap.get(k);
+          }
+          return out;
+        },
+        putAll: (obj) => {
+          for (const [k, v] of Object.entries(obj)) {
+            assert.ok(Buffer.byteLength(v, 'utf8') <= 100000, `Cache value exceeded 100KB for ${k}`);
+            cacheMap.set(k, v);
+          }
+        },
+        removeAll: (keys) => {
+          for (const k of keys) cacheMap.delete(k);
+        }
+      })
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock: () => true,
+        releaseLock: () => {}
+      })
+    },
+    DriveApp: {
+      getRootFolder: () => makeFolderObj(rootId),
+      getFolderById: (id) => {
+        assert.ok(folders.has(id), `Folder not found: ${id}`);
+        return makeFolderObj(id);
+      },
+      getFileById: (id) => {
+        assert.ok(files.has(id), `File not found: ${id}`);
+        return makeFileObj(id);
+      }
+    }
+  };
+
+  if (enableDriveV3) {
+    sandbox.Drive = {
+      Files: {
+        create: (meta, blob) => {
+          const nid = (meta.mimeType === 'application/vnd.google-apps.folder' ? 'fld_' : 'fil_') + seq++;
+          const parentId = (meta.parents && meta.parents[0]) || rootId;
+          if (meta.mimeType === 'application/vnd.google-apps.folder') {
+            folders.set(nid, { id: nid, name: meta.name, parentId, trashed: false });
+          } else {
+            const content = blob ? blob.getDataAsString() : '';
+            files.set(nid, { id: nid, name: meta.name, parentId, content, trashed: false });
+          }
+          return { id: nid, name: meta.name };
+        },
+        list: ({ q }) => {
+          const nameMatch = q.match(/name = '([^']+)'/);
+          const parentMatch = q.match(/'([^']+)' in parents/);
+          const isFolder = q.includes('application/vnd.google-apps.folder');
+          const name = nameMatch ? nameMatch[1] : null;
+          const parentId = parentMatch ? parentMatch[1] : null;
+          const store = isFolder ? folders : files;
+          const matched = [...store.values()].filter(
+            (item) =>
+              !item.trashed &&
+              (!name || item.name === name) &&
+              (!parentId || item.parentId === parentId)
+          );
+          return { files: matched.map((m) => ({ id: m.id, name: m.name })) };
+        },
+        get: (id) => {
+          assert.ok(files.has(id), `Drive.Files.get file not found: ${id}`);
+          const content = files.get(id).content;
+          if (simulateV3ArrayBug && content.trimStart().startsWith('[')) {
+            throw new Error(`HttpResponseException: Response Code: 200. Message: ${content.slice(0, 120)}...`);
+          }
+          return content;
+        },
+        update: (meta, id, blob) => {
+          assert.ok(files.has(id), `Drive.Files.update file not found: ${id}`);
+          if (blob) {
+            files.get(id).content = blob.getDataAsString();
+          }
+          if (meta && meta.trashed !== undefined) {
+            files.get(id).trashed = Boolean(meta.trashed);
+          }
+          return { id, trashed: files.get(id).trashed };
+        }
+      }
+    };
+  }
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+  return { DriveDB: sandbox.DriveDB, files, folders, cacheMap };
+}
+
+function runSuite(driverLabel, enableDriveV3, simulateV3ArrayBug = false) {
+  const { DriveDB, cacheMap } = createMockEnv({ enableDriveV3, simulateV3ArrayBug });
+  assert.equal(DriveDB.version(), '1.0.0');
+
+  // 1. Zero-config connect()
+  const db = DriveDB.connect();
+  assert.equal(db.driver, enableDriveV3 ? 'drive_v3' : 'drive_app');
+  const sameDb = DriveDB.connect();
+  assert.equal(sameDb.folderId, db.folderId);
+
+  // 2. Define table with sharding (shardSize = 2 to force multi-shard!)
+  const students = db.defineTable('students', {
+    primaryKey: 'id',
+    autoId: 'seq',
+    unique: ['code'],
+    indexes: ['grade', 'room', 'status'],
+    rangeIndexes: ['score'],
+    shardSize: 2,
+    required: ['name'],
+    defaults: { status: 'active' }
+  });
+
+  // 3. Batch insert across multiple shards
+  students.insertMany([
+    { code: '67001', name: 'สมชาย', grade: 'M1', room: '1', score: 85 },
+    { code: '67002', name: 'สมหญิง', grade: 'M1', room: '1', score: 92 },
+    { code: '67003', name: 'กิตติ', grade: 'M1', room: '2', score: 70 },
+    { code: '67004', name: 'มานะ', grade: 'M2', room: '1', score: 60, status: 'inactive' },
+    { code: '67005', name: 'ปิติ', grade: 'M2', room: '2', score: 98 }
+  ]);
+  assert.equal(students.count(), 5);
+  assert.equal(students.healthCheck().shards, 3);
+  assert.equal(students.healthCheck().ok, true);
+
+  // 4. Primary & Unique lookup
+  assert.equal(students.findById('2').name, 'สมหญิง');
+  assert.equal(students.findUnique('code', '67003').name, 'กิตติ');
+  assert.equal(students.findUnique('code', '99999'), null);
+
+  // 5. Duplicate unique & validation errors
+  assert.throws(
+    () => students.insert({ code: '67001', name: 'ซ้ำ' }),
+    (err) => err.code === DriveDB.ERROR_CODES.UNIQUE_VIOLATION
+  );
+  assert.throws(
+    () => students.insert({ code: '67099' }),
+    (err) => err.code === DriveDB.ERROR_CODES.VALIDATION_ERROR
+  );
+
+  // 6. Inverted, IN, Range, Text, Sort, Limit, Select queries
+  const m1Room1 = students.where({ grade: 'M1', room: '1' });
+  assert.equal(m1Room1.length, 2);
+
+  const highScorers = students.where(
+    { score: { gte: 85, lt: 98 } },
+    { orderBy: 'score', order: 'desc', select: ['name', 'score'] }
+  );
+  assert.deepEqual(
+    Array.from(highScorers.map((r) => r.name)),
+    ['สมหญิง', 'สมชาย']
+  );
+
+  const inRooms = students.where({ room: { in: ['2'] }, status: 'active' });
+  assert.equal(inRooms.length, 2);
+
+  const containsThai = students.where({ name: { contains: 'สม' } });
+  assert.equal(containsThai.length, 2);
+
+  // 7. Update & Optimistic Locking
+  const before = students.findById('1');
+  const after = students.update('1', { room: '2', score: 95, code: '67001-NEW' }, { expectedVersion: before._v });
+  assert.equal(after.room, '2');
+  assert.equal(after._v, 2);
+  assert.equal(students.findUnique('code', '67001'), null);
+  assert.equal(students.findUnique('code', '67001-NEW').id, '1');
+  assert.equal(students.where({ room: '1', grade: 'M1' }).length, 1);
+
+  assert.throws(
+    () => students.update('1', { score: 10 }, { expectedVersion: 1 }),
+    (err) => err.code === DriveDB.ERROR_CODES.VERSION_CONFLICT
+  );
+
+  // 8. Upsert
+  const upserted = students.upsert({ id: '6', code: '67006', name: 'ชูใจ', grade: 'M3', room: '1', score: 88 });
+  assert.equal(upserted.name, 'ชูใจ');
+  assert.equal(students.count(), 6);
+
+  // 9. Soft delete & Compact
+  assert.equal(students.delete('4'), true);
+  assert.equal(students.delete('4'), false);
+  assert.equal(students.findById('4'), null);
+  assert.equal(students.count(), 5);
+  assert.equal(students.healthCheck().tombstones, 1);
+
+  const compactResult = students.compact();
+  assert.equal(compactResult.rowCount, 5);
+  assert.equal(compactResult.tombstones, 0);
+  assert.equal(students.healthCheck().ok, true);
+
+  // 10. Schema Evolution: add new index on existing populated table
+  db.defineTable('students', { indexes: ['name'] });
+  const foundAfterEvolve = students.where({ name: 'ชูใจ' });
+  assert.equal(foundAfterEvolve.length, 1);
+
+  // 11. Chunked CacheService with > 80KB Thai Unicode payload
+  const bigTable = db.defineTable('notes', { primaryKey: 'id' });
+  const bigText = 'กขคงจฉชซญฎ'.repeat(12000); // ~360 KB UTF-8
+  bigTable.insert({ id: 'N1', body: bigText });
+  const gotBig = bigTable.findById('N1');
+  assert.equal(gotBig.body.length, bigText.length);
+  const chunkKeys = [...cacheMap.keys()].filter((k) => k.includes('notes') && k.includes(':s1:'));
+  assert.ok(chunkKeys.length >= 4, `Expected chunked cache entries, got ${chunkKeys.length}`);
+
+  console.log(`PASS [${driverLabel}] - all 11 test groups passed! (cache keys: ${cacheMap.size})`);
+}
+
+runSuite('DriveApp fallback', false);
+runSuite('Drive API v3', true);
+runSuite('Drive API v3 (GAS array Response Code 200 fallback)', true, true);

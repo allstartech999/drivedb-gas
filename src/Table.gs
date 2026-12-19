@@ -1,0 +1,839 @@
+/**
+ * DriveDB - Table Engine
+ * Handles sharding, CRUD, Query Planner, LockService, soft delete (tombstone),
+ * compact(), rebuildIndex(), healthCheck(), and Schema evolution.
+ */
+var DriveDBInternal_ = DriveDBInternal_ || {};
+
+DriveDBInternal_.createTable = function (dbContext, tableName) {
+  var Storage = DriveDBInternal_.Storage;
+  var Idx = DriveDBInternal_.IndexEngine;
+  var ERR = DriveDBInternal_.ERROR_CODES;
+  var cache = dbContext.cache;
+  var lockTimeout = dbContext.options.lockTimeoutMs || DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS;
+
+  function withLock_(fn) {
+    var hasLockService = typeof LockService !== 'undefined' && LockService.getScriptLock;
+    if (!hasLockService) {
+      return fn();
+    }
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(lockTimeout)) {
+      throw DriveDBInternal_.makeError(
+        ERR.LOCK_TIMEOUT,
+        'Could not acquire lock for table "' + tableName + '" within ' + lockTimeout + 'ms'
+      );
+    }
+    try {
+      return fn();
+    } finally {
+      lock.releaseLock();
+    }
+  }
+
+  function getTableInfo_() {
+    var manifest = dbContext.getManifest();
+    var info = manifest.tables[tableName];
+    if (!info) {
+      dbContext.defineTable(tableName, {});
+      manifest = dbContext.getManifest();
+      info = manifest.tables[tableName];
+    }
+    return info;
+  }
+
+  function metaCacheKey_() {
+    return 't:' + tableName + ':meta';
+  }
+
+  function loadMeta_(forceFresh) {
+    var info = getTableInfo_();
+    if (!forceFresh) {
+      var cached = cache.get(metaCacheKey_());
+      if (cached) return cached;
+    }
+    var meta = Storage.readJsonFile(info.metaFileId);
+    cache.set(metaCacheKey_(), meta);
+    return meta;
+  }
+
+  function saveMeta_(meta) {
+    var info = getTableInfo_();
+    meta.updatedAt = DriveDBInternal_.nowIso();
+    Storage.writeJsonFile(info.metaFileId, meta);
+    cache.set(metaCacheKey_(), meta);
+  }
+
+  function getIndexVersion_(meta, fileKey) {
+    if (meta.indexVersions && meta.indexVersions[fileKey] !== undefined) {
+      return meta.indexVersions[fileKey];
+    }
+    return meta.version || 1;
+  }
+
+  function idxCacheKey_(meta, fileKey) {
+    return 't:' + tableName + ':' + fileKey + ':v' + getIndexVersion_(meta, fileKey);
+  }
+
+  function ensureBundleShape_(bundle, schema) {
+    var b = bundle && typeof bundle === 'object' ? bundle : {};
+    if (!b.pk || typeof b.pk !== 'object') b.pk = {};
+    if (!b.unique || typeof b.unique !== 'object') b.unique = {};
+    if (!b.inverted || typeof b.inverted !== 'object') b.inverted = {};
+    if (!b.range || typeof b.range !== 'object') b.range = {};
+    if (schema) {
+      for (var u = 0; u < schema.unique.length; u++) {
+        var uf = schema.unique[u];
+        if (!b.unique[uf]) b.unique[uf] = {};
+      }
+      for (var ix = 0; ix < schema.indexes.length; ix++) {
+        var f = schema.indexes[ix];
+        if (!b.inverted[f]) b.inverted[f] = {};
+      }
+      for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+        var rf = schema.rangeIndexes[rg];
+        if (!Array.isArray(b.range[rf])) b.range[rf] = [];
+      }
+    }
+    return b;
+  }
+
+  function loadBundle_(meta, schema, forceFresh) {
+    var info = getTableInfo_();
+    var fileId = meta.indexFiles.bundle;
+    if (!fileId) {
+      // Auto-migrate legacy per-field index files (if any) into a single bundle file
+      var migrated = ensureBundleShape_({}, schema);
+      if (meta.indexFiles.pk) {
+        migrated.pk = Storage.readJsonFile(meta.indexFiles.pk) || {};
+      }
+      if (schema) {
+        for (var u = 0; u < schema.unique.length; u++) {
+          var uf = schema.unique[u];
+          var uk = 'u_' + uf;
+          if (meta.indexFiles[uk]) migrated.unique[uf] = Storage.readJsonFile(meta.indexFiles[uk]) || {};
+        }
+        for (var ix = 0; ix < schema.indexes.length; ix++) {
+          var f = schema.indexes[ix];
+          var ik = 'i_' + f;
+          if (meta.indexFiles[ik]) migrated.inverted[f] = Storage.readJsonFile(meta.indexFiles[ik]) || {};
+        }
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+          var rf = schema.rangeIndexes[rg];
+          var rk = 'r_' + rf;
+          if (meta.indexFiles[rk]) migrated.range[rf] = Storage.readJsonFile(meta.indexFiles[rk]) || [];
+        }
+      }
+      var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, migrated);
+      meta.indexFiles.bundle = fNew.id;
+      if (!meta.indexVersions) meta.indexVersions = {};
+      meta.indexVersions.bundle = 1;
+      saveMeta_(meta);
+      cache.set(idxCacheKey_(meta, 'bundle'), migrated);
+      return migrated;
+    }
+    if (!forceFresh) {
+      var cached = cache.get(idxCacheKey_(meta, 'bundle'));
+      if (cached !== null) return ensureBundleShape_(cached, schema);
+    }
+    var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
+    cache.set(idxCacheKey_(meta, 'bundle'), data);
+    return data;
+  }
+
+  function saveBundle_(meta, bundle) {
+    var info = getTableInfo_();
+    if (!meta.indexVersions) meta.indexVersions = {};
+    meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
+    if (!meta.indexFiles.bundle) {
+      var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle);
+      meta.indexFiles.bundle = fNew.id;
+    } else {
+      Storage.writeJsonFile(meta.indexFiles.bundle, bundle);
+    }
+    // Write-through cache under the new version key so immediate reads hit L1/L2
+    cache.set(idxCacheKey_(meta, 'bundle'), bundle);
+    return meta.indexFiles.bundle;
+  }
+
+  function loadIndex_(meta, fileKey, fileName, defaultVal, forceFresh) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var bundle = loadBundle_(meta, schema, forceFresh);
+    if (fileKey === 'pk') return bundle.pk;
+    if (fileKey.indexOf('u_') === 0) return bundle.unique[fileKey.slice(2)] || defaultVal;
+    if (fileKey.indexOf('i_') === 0) return bundle.inverted[fileKey.slice(2)] || defaultVal;
+    if (fileKey.indexOf('r_') === 0) return bundle.range[fileKey.slice(2)] || defaultVal;
+    return defaultVal;
+  }
+
+  function loadShard_(meta, shardNo, forceFresh) {
+    var shardKey = String(shardNo);
+    var fileId = meta.shards[shardKey];
+    if (!fileId) {
+      return [];
+    }
+    var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+    if (!forceFresh) {
+      var cached = cache.get(cKey);
+      if (cached !== null) return cached;
+    }
+    var rows = Storage.readJsonFile(fileId);
+    cache.set(cKey, rows);
+    return rows;
+  }
+
+  function saveShard_(meta, shardNo, rows) {
+    var info = getTableInfo_();
+    var shardKey = String(shardNo);
+    if (!meta.shards[shardKey]) {
+      var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, rows);
+      meta.shards[shardKey] = created.id;
+      meta.shardVersions[shardKey] = 1;
+    } else {
+      Storage.writeJsonFile(meta.shards[shardKey], rows);
+      meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+    }
+    var cKey = 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey];
+    cache.set(cKey, rows);
+  }
+
+  function getSchema_(info) {
+    var s = info.schema || {};
+    return {
+      primaryKey: s.primaryKey || 'id',
+      autoId: s.autoId || 'uuid',
+      unique: s.unique || [],
+      indexes: s.indexes || [],
+      rangeIndexes: s.rangeIndexes || [],
+      shardSize: s.shardSize || DriveDBInternal_.DEFAULT_SHARD_SIZE,
+      timestamps: s.timestamps !== false,
+      required: s.required || [],
+      defaults: s.defaults || {}
+    };
+  }
+
+  function applyDefaultsAndValidate_(record, schema, meta, isInsert) {
+    var out = DriveDBInternal_.clone(record);
+    if (!out || typeof out !== 'object' || Array.isArray(out)) {
+      throw DriveDBInternal_.makeError(ERR.VALIDATION_ERROR, 'Record must be a plain object');
+    }
+    if (isInsert) {
+      var defKeys = Object.keys(schema.defaults);
+      for (var d = 0; d < defKeys.length; d++) {
+        var dk = defKeys[d];
+        if (out[dk] === undefined) {
+          out[dk] = DriveDBInternal_.clone(schema.defaults[dk]);
+        }
+      }
+      if (out[schema.primaryKey] === undefined || out[schema.primaryKey] === null || out[schema.primaryKey] === '') {
+        if (schema.autoId === 'seq') {
+          meta.nextSeqId = (meta.nextSeqId || 0) + 1;
+          out[schema.primaryKey] = String(meta.nextSeqId);
+        } else {
+          out[schema.primaryKey] = DriveDBInternal_.uuid();
+        }
+      } else {
+        out[schema.primaryKey] = String(out[schema.primaryKey]);
+      }
+      if (schema.timestamps) {
+        var now = DriveDBInternal_.nowIso();
+        if (!out._createdAt) out._createdAt = now;
+        out._updatedAt = now;
+      }
+      out._v = 1;
+    }
+    for (var r = 0; r < schema.required.length; r++) {
+      var req = schema.required[r];
+      if (out[req] === undefined || out[req] === null || out[req] === '') {
+        throw DriveDBInternal_.makeError(
+          ERR.VALIDATION_ERROR,
+          'Missing required field "' + req + '" in table "' + tableName + '"'
+        );
+      }
+    }
+    return out;
+  }
+
+  function stripInternal_(row, selectFields) {
+    if (!row) return null;
+    if (selectFields && selectFields.length > 0) {
+      var picked = {};
+      for (var i = 0; i < selectFields.length; i++) {
+        var f = selectFields[i];
+        if (row[f] !== undefined) picked[f] = row[f];
+      }
+      return picked;
+    }
+    var copy = DriveDBInternal_.clone(row);
+    delete copy._d;
+    return copy;
+  }
+
+  function loadAllActiveRows_(meta, pkIdx, forceFresh) {
+    var rows = [];
+    var shardNos = Object.keys(meta.shards);
+    shardNos.sort(function (a, b) {
+      return Number(a) - Number(b);
+    });
+    for (var s = 0; s < shardNos.length; s++) {
+      var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh);
+      for (var r = 0; r < shardRows.length; r++) {
+        if (!shardRows[r]._d) rows.push(shardRows[r]);
+      }
+    }
+    return rows;
+  }
+
+  function fetchRowsByIds_(meta, pkIdx, ids) {
+    var byShard = {};
+    for (var i = 0; i < ids.length; i++) {
+      var loc = pkIdx[String(ids[i])];
+      if (!loc) continue;
+      var sNo = loc[0];
+      var pos = loc[1];
+      if (!byShard[sNo]) byShard[sNo] = [];
+      byShard[sNo].push(pos);
+    }
+    var result = [];
+    var shardKeys = Object.keys(byShard);
+    for (var s = 0; s < shardKeys.length; s++) {
+      var shardNo = Number(shardKeys[s]);
+      var shardRows = loadShard_(meta, shardNo, false);
+      var positions = byShard[shardKeys[s]];
+      for (var p = 0; p < positions.length; p++) {
+        var row = shardRows[positions[p]];
+        if (row && !row._d) result.push(row);
+      }
+    }
+    return result;
+  }
+
+  function applySortSlice_(rows, options) {
+    var out = rows.slice();
+    if (options && options.orderBy) {
+      var field = options.orderBy;
+      var dir = String(options.order || 'asc').toLowerCase() === 'desc' ? -1 : 1;
+      out.sort(function (a, b) {
+        var va = a[field];
+        var vb = b[field];
+        if (va === vb) return 0;
+        if (va === undefined || va === null) return 1;
+        if (vb === undefined || vb === null) return -1;
+        return Idx.compareVals(Idx.toComparable(va), Idx.toComparable(vb)) * dir;
+      });
+    }
+    var offset = (options && options.offset) || 0;
+    var limit = options && options.limit !== undefined ? options.limit : out.length;
+    var sliced = out.slice(offset, offset + limit);
+    var selectFields = options && options.select ? options.select : null;
+    var mapped = [];
+    for (var i = 0; i < sliced.length; i++) {
+      mapped.push(stripInternal_(sliced[i], selectFields));
+    }
+    return mapped;
+  }
+
+  function loadAllIndexes_(meta, schema, forceFresh) {
+    return loadBundle_(meta, schema, forceFresh);
+  }
+
+  function saveAllIndexes_(meta, schema, indexes) {
+    saveBundle_(meta, ensureBundleShape_(indexes, schema));
+  }
+
+  function insertManyInternal_(records) {
+    if (!Array.isArray(records)) {
+      throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'insertMany expects an array of records');
+    }
+    if (records.length === 0) return [];
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+      var indexes = loadAllIndexes_(meta, schema, false);
+
+      var shardNo = meta.activeShard || 1;
+      var activeShard = loadShard_(meta, shardNo, false);
+      var dirtyShards = {};
+      dirtyShards[shardNo] = activeShard;
+
+      var inserted = [];
+      for (var i = 0; i < records.length; i++) {
+        var doc = applyDefaultsAndValidate_(records[i], schema, meta, true);
+        var id = String(doc[schema.primaryKey]);
+        if (indexes.pk[id]) {
+          throw DriveDBInternal_.makeError(
+            ERR.UNIQUE_VIOLATION,
+            'Duplicate primary key "' + id + '" in table "' + tableName + '"',
+            { id: id }
+          );
+        }
+        for (var u = 0; u < schema.unique.length; u++) {
+          var uf = schema.unique[u];
+          Idx.uniqueCheck(indexes.unique[uf], doc[uf], id);
+        }
+
+        if (activeShard.length >= schema.shardSize) {
+          shardNo += 1;
+          activeShard = loadShard_(meta, shardNo, false);
+          dirtyShards[shardNo] = activeShard;
+        }
+        var pos = activeShard.length;
+        activeShard.push(doc);
+        indexes.pk[id] = [shardNo, pos];
+
+        for (var u2 = 0; u2 < schema.unique.length; u2++) {
+          var uf2 = schema.unique[u2];
+          Idx.uniqueSet(indexes.unique[uf2], doc[uf2], id);
+        }
+        for (var ix = 0; ix < schema.indexes.length; ix++) {
+          var f = schema.indexes[ix];
+          Idx.invertedAdd(indexes.inverted[f], doc[f], id);
+        }
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+          var rf = schema.rangeIndexes[rg];
+          Idx.rangeInsert(indexes.range[rf], doc[rf], id);
+        }
+
+        meta.rowCount = (meta.rowCount || 0) + 1;
+        inserted.push(stripInternal_(doc));
+      }
+
+      meta.activeShard = shardNo;
+      meta.version = (meta.version || 0) + 1;
+
+      var dirtyKeys = Object.keys(dirtyShards);
+      for (var d = 0; d < dirtyKeys.length; d++) {
+        saveShard_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]);
+      }
+      saveAllIndexes_(meta, schema, indexes);
+      saveMeta_(meta);
+      return inserted;
+    });
+  }
+
+  function insert(record) {
+    return insertManyInternal_([record])[0];
+  }
+
+  function insertMany(records) {
+    return insertManyInternal_(records);
+  }
+
+  function findById(id, options) {
+    if (id === undefined || id === null) return null;
+    var meta = loadMeta_(false);
+    var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
+    var loc = pk[String(id)];
+    if (!loc) return null;
+    var shardRows = loadShard_(meta, loc[0], false);
+    var row = shardRows[loc[1]];
+    if (!row || row._d) return null;
+    return stripInternal_(row, options && options.select ? options.select : null);
+  }
+
+  function findUnique(field, value, options) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    if (schema.unique.indexOf(field) !== -1) {
+      var meta = loadMeta_(false);
+      var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+      var id = uIdx[Idx.toKey(value)];
+      if (!id) return null;
+      return findById(id, options);
+    }
+    var filter = {};
+    filter[field] = value;
+    return findOne(filter, options);
+  }
+
+  function where(filter, options) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var meta = loadMeta_(false);
+    var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
+    var filterObj = filter || {};
+    var fields = Object.keys(filterObj);
+
+    var candidateLists = [];
+
+    for (var i = 0; i < fields.length; i++) {
+      var field = fields[i];
+      var val = filterObj[field];
+
+      if (field === schema.primaryKey && (typeof val !== 'object' || val === null)) {
+        var found = pk[String(val)] ? [String(val)] : [];
+        candidateLists.push(found);
+        continue;
+      }
+
+      if (schema.unique.indexOf(field) !== -1 && (typeof val !== 'object' || val === null)) {
+        var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+        var uid = uIdx[Idx.toKey(val)];
+        candidateLists.push(uid ? [String(uid)] : []);
+        continue;
+      }
+
+      if (schema.indexes.indexOf(field) !== -1) {
+        if (val !== null && typeof val === 'object' && Array.isArray(val.in)) {
+          var invIdxIn = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+          var unionSet = {};
+          for (var k = 0; k < val.in.length; k++) {
+            var idsForVal = invIdxIn[Idx.toKey(val.in[k])] || [];
+            for (var m = 0; m < idsForVal.length; m++) {
+              unionSet[idsForVal[m]] = true;
+            }
+          }
+          candidateLists.push(Object.keys(unionSet));
+          continue;
+        } else if (typeof val !== 'object' || val === null) {
+          var invIdx = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+          candidateLists.push((invIdx[Idx.toKey(val)] || []).slice());
+          continue;
+        }
+      }
+
+      if (
+        schema.rangeIndexes.indexOf(field) !== -1 &&
+        val !== null &&
+        typeof val === 'object' &&
+        (val.gt !== undefined || val.gte !== undefined || val.lt !== undefined || val.lte !== undefined)
+      ) {
+        var rIdx = loadIndex_(meta, 'r_' + field, '_idx_r_' + field + '.json', [], false);
+        candidateLists.push(Idx.rangeQuery(rIdx, val));
+      }
+    }
+
+    var candidateIds = candidateLists.length > 0 ? Idx.intersectIds(candidateLists) : null;
+    var rows;
+    if (candidateIds !== null) {
+      rows = fetchRowsByIds_(meta, pk, candidateIds);
+    } else {
+      rows = loadAllActiveRows_(meta, pk, false);
+    }
+
+    var matched = [];
+    for (var r = 0; r < rows.length; r++) {
+      if (Idx.matchesFilter(rows[r], filterObj)) {
+        matched.push(rows[r]);
+      }
+    }
+    return applySortSlice_(matched, options);
+  }
+
+  function findOne(filter, options) {
+    var opts = DriveDBInternal_.clone(options || {});
+    opts.limit = 1;
+    var res = where(filter, opts);
+    return res.length > 0 ? res[0] : null;
+  }
+
+  function count(filter) {
+    if (!filter || Object.keys(filter).length === 0) {
+      return loadMeta_(false).rowCount || 0;
+    }
+    return where(filter).length;
+  }
+
+  function update(id, patch, options) {
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+      var indexes = loadBundle_(meta, schema, false);
+      var sid = String(id);
+      var loc = indexes.pk[sid];
+      if (!loc) {
+        throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + sid + '" not found in "' + tableName + '"');
+      }
+      var shardNo = loc[0];
+      var pos = loc[1];
+      var shardRows = loadShard_(meta, shardNo, false);
+      var existing = shardRows[pos];
+      if (!existing || existing._d) {
+        throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + sid + '" not found in "' + tableName + '"');
+      }
+
+      if (options && options.expectedVersion !== undefined && existing._v !== options.expectedVersion) {
+        throw DriveDBInternal_.makeError(
+          ERR.VERSION_CONFLICT,
+          'Version conflict for record "' + sid + '"',
+          { expected: options.expectedVersion, actual: existing._v }
+        );
+      }
+
+      var oldCopy = DriveDBInternal_.clone(existing);
+      var updated = DriveDBInternal_.clone(existing);
+      var patchKeys = Object.keys(patch || {});
+      for (var i = 0; i < patchKeys.length; i++) {
+        var pkField = patchKeys[i];
+        if (pkField === schema.primaryKey || pkField === '_createdAt' || pkField === '_v' || pkField === '_d') {
+          continue;
+        }
+        updated[pkField] = patch[pkField];
+      }
+
+      if (schema.timestamps) {
+        updated._updatedAt = DriveDBInternal_.nowIso();
+      }
+      updated._v = (existing._v || 1) + 1;
+
+      applyDefaultsAndValidate_(updated, schema, meta, false);
+
+      // Update unique/inverted/range indexes in memory inside the bundle (single write!)
+      for (var u = 0; u < schema.unique.length; u++) {
+        var uf = schema.unique[u];
+        if (updated[uf] !== oldCopy[uf]) {
+          Idx.uniqueCheck(indexes.unique[uf], updated[uf], sid);
+        }
+      }
+      var indexChanged = false;
+      for (var u2 = 0; u2 < schema.unique.length; u2++) {
+        var uf2 = schema.unique[u2];
+        if (updated[uf2] !== oldCopy[uf2]) {
+          Idx.uniqueRemove(indexes.unique[uf2], oldCopy[uf2], sid);
+          Idx.uniqueSet(indexes.unique[uf2], updated[uf2], sid);
+          indexChanged = true;
+        }
+      }
+      for (var ix = 0; ix < schema.indexes.length; ix++) {
+        var f = schema.indexes[ix];
+        if (updated[f] !== oldCopy[f]) {
+          Idx.invertedRemove(indexes.inverted[f], oldCopy[f], sid);
+          Idx.invertedAdd(indexes.inverted[f], updated[f], sid);
+          indexChanged = true;
+        }
+      }
+      for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+        var rf = schema.rangeIndexes[rg];
+        if (updated[rf] !== oldCopy[rf]) {
+          Idx.rangeRemove(indexes.range[rf], oldCopy[rf], sid);
+          Idx.rangeInsert(indexes.range[rf], updated[rf], sid);
+          indexChanged = true;
+        }
+      }
+
+      shardRows[pos] = updated;
+      meta.version = (meta.version || 0) + 1;
+
+      saveShard_(meta, shardNo, shardRows);
+      if (indexChanged) {
+        saveBundle_(meta, indexes);
+      }
+      saveMeta_(meta);
+      return stripInternal_(updated);
+    });
+  }
+
+  function upsert(record) {
+    var info = getTableInfo_();
+    var schema = getSchema_(info);
+    var id = record && record[schema.primaryKey];
+    if (id !== undefined && id !== null && findById(id) !== null) {
+      return update(id, record);
+    }
+    return insert(record);
+  }
+
+  function remove(id) {
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+      var indexes = loadAllIndexes_(meta, schema, false);
+      var sid = String(id);
+      var loc = indexes.pk[sid];
+      if (!loc) return false;
+
+      var shardNo = loc[0];
+      var pos = loc[1];
+      var shardRows = loadShard_(meta, shardNo, false);
+      var existing = shardRows[pos];
+      if (!existing || existing._d) return false;
+
+      existing._d = 1;
+      if (schema.timestamps) {
+        existing._updatedAt = DriveDBInternal_.nowIso();
+      }
+      delete indexes.pk[sid];
+
+      for (var u = 0; u < schema.unique.length; u++) {
+        var uf = schema.unique[u];
+        Idx.uniqueRemove(indexes.unique[uf], existing[uf], sid);
+      }
+      for (var ix = 0; ix < schema.indexes.length; ix++) {
+        var f = schema.indexes[ix];
+        Idx.invertedRemove(indexes.inverted[f], existing[f], sid);
+      }
+      for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+        var rf = schema.rangeIndexes[rg];
+        Idx.rangeRemove(indexes.range[rf], existing[rf], sid);
+      }
+
+      meta.rowCount = Math.max(0, (meta.rowCount || 0) - 1);
+      meta.tombstones = (meta.tombstones || 0) + 1;
+      meta.version = (meta.version || 0) + 1;
+
+      saveShard_(meta, shardNo, shardRows);
+      saveAllIndexes_(meta, schema, indexes);
+      saveMeta_(meta);
+      return true;
+    });
+  }
+
+  function rebuildIndex() {
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+
+      var pk = {};
+      var unique = {};
+      var inverted = {};
+      var range = {};
+      for (var u = 0; u < schema.unique.length; u++) unique[schema.unique[u]] = {};
+      for (var ix = 0; ix < schema.indexes.length; ix++) inverted[schema.indexes[ix]] = {};
+      for (var rg = 0; rg < schema.rangeIndexes.length; rg++) range[schema.rangeIndexes[rg]] = [];
+
+      var activeCount = 0;
+      var tombstoneCount = 0;
+      var shardNos = Object.keys(meta.shards).sort(function (a, b) {
+        return Number(a) - Number(b);
+      });
+
+      for (var s = 0; s < shardNos.length; s++) {
+        var shardNo = Number(shardNos[s]);
+        var rows = loadShard_(meta, shardNo, true);
+        for (var pos = 0; pos < rows.length; pos++) {
+          var row = rows[pos];
+          if (row._d) {
+            tombstoneCount++;
+            continue;
+          }
+          var id = String(row[schema.primaryKey]);
+          pk[id] = [shardNo, pos];
+          activeCount++;
+          for (var u2 = 0; u2 < schema.unique.length; u2++) {
+            var uf = schema.unique[u2];
+            Idx.uniqueSet(unique[uf], row[uf], id);
+          }
+          for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
+            var f = schema.indexes[ix2];
+            Idx.invertedAdd(inverted[f], row[f], id);
+          }
+          for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
+            var rf = schema.rangeIndexes[rg2];
+            Idx.rangeInsert(range[rf], row[rf], id);
+          }
+        }
+      }
+
+      meta.rowCount = activeCount;
+      meta.tombstones = tombstoneCount;
+      meta.version = (meta.version || 0) + 1;
+
+      saveAllIndexes_(meta, schema, { pk: pk, unique: unique, inverted: inverted, range: range });
+      saveMeta_(meta);
+      return { rowCount: activeCount, tombstones: tombstoneCount, shards: shardNos.length };
+    });
+  }
+
+  function compact() {
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(true);
+
+      var allRows = [];
+      var shardNos = Object.keys(meta.shards).sort(function (a, b) {
+        return Number(a) - Number(b);
+      });
+      for (var s = 0; s < shardNos.length; s++) {
+        var rows = loadShard_(meta, Number(shardNos[s]), false);
+        for (var r = 0; r < rows.length; r++) {
+          if (!rows[r]._d) allRows.push(rows[r]);
+        }
+      }
+
+      var bundle = ensureBundleShape_({}, schema);
+      var newShardCount = Math.max(1, Math.ceil(allRows.length / schema.shardSize));
+      for (var n = 1; n <= newShardCount; n++) {
+        var chunk = allRows.slice((n - 1) * schema.shardSize, n * schema.shardSize);
+        saveShard_(meta, n, chunk);
+        for (var pos = 0; pos < chunk.length; pos++) {
+          var row = chunk[pos];
+          var id = String(row[schema.primaryKey]);
+          bundle.pk[id] = [n, pos];
+          for (var u2 = 0; u2 < schema.unique.length; u2++) {
+            var uf = schema.unique[u2];
+            Idx.uniqueSet(bundle.unique[uf], row[uf], id);
+          }
+          for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
+            var f = schema.indexes[ix2];
+            Idx.invertedAdd(bundle.inverted[f], row[f], id);
+          }
+          for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
+            var rf = schema.rangeIndexes[rg2];
+            Idx.rangeInsert(bundle.range[rf], row[rf], id);
+          }
+        }
+      }
+
+      // Trash unused trailing shards
+      for (var s2 = 0; s2 < shardNos.length; s2++) {
+        var oldNo = Number(shardNos[s2]);
+        if (oldNo > newShardCount) {
+          Storage.trashFile(meta.shards[String(oldNo)]);
+          delete meta.shards[String(oldNo)];
+          delete meta.shardVersions[String(oldNo)];
+        }
+      }
+
+      meta.activeShard = newShardCount;
+      meta.tombstones = 0;
+      meta.rowCount = allRows.length;
+      meta.version = (meta.version || 0) + 1;
+      saveBundle_(meta, bundle);
+      saveMeta_(meta);
+
+      return { rowCount: allRows.length, tombstones: 0, shards: newShardCount };
+    });
+  }
+
+  function healthCheck() {
+    var info = getTableInfo_();
+    var meta = loadMeta_(true);
+    var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, true);
+    var pkCount = Object.keys(pk).length;
+    var ok = pkCount === meta.rowCount;
+    return {
+      ok: ok,
+      table: tableName,
+      driver: Storage.getDriverName(),
+      rowCount: meta.rowCount,
+      indexedCount: pkCount,
+      tombstones: meta.tombstones || 0,
+      shards: Object.keys(meta.shards).length,
+      version: meta.version,
+      schema: getSchema_(info)
+    };
+  }
+
+  return {
+    name: tableName,
+    insert: insert,
+    insertMany: insertMany,
+    upsert: upsert,
+    findById: findById,
+    findUnique: findUnique,
+    findOne: findOne,
+    where: where,
+    count: count,
+    update: update,
+    delete: remove,
+    rebuildIndex: rebuildIndex,
+    compact: compact,
+    healthCheck: healthCheck
+  };
+};

@@ -1,0 +1,2009 @@
+/**
+ * DriveDB v1.0.0 - Single-File Drop-In Bundle for Google Apps Script
+ * Plug-and-play indexed database backed by Google Drive.
+ * Auto-detects Advanced Drive Service v3 and falls back to DriveApp seamlessly.
+ *
+ * Usage:
+ *   const db = DriveDB.connect();              // zero-config default folder
+ *   const db = DriveDB.create('MyAppDB');      // create new DB folder
+ *   const db = DriveDB.openById(FOLDER_ID);    // open existing DB folder
+ */
+var DriveDB = (function () {
+  // ===== Constants.gs =====
+  /**
+   * DriveDB - Internal Error Helpers & Constants
+   * Trailing underscore hides internal symbols from GAS Library autocomplete.
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.ENGINE_VERSION = '1.0.0';
+  DriveDBInternal_.MANIFEST_FILE = 'manifest.json';
+  DriveDBInternal_.TABLES_FOLDER = 'tables';
+  DriveDBInternal_.DEFAULT_DB_NAME = 'DriveDB';
+  DriveDBInternal_.DEFAULT_SHARD_SIZE = 1500;
+  DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS = 15000;
+  DriveDBInternal_.CACHE_CHUNK_BYTES = 80000; // safe margin below GAS 100 KB limit
+  DriveDBInternal_.CACHE_TTL_SEC = 21600;     // 6 hours max for CacheService
+  DriveDBInternal_.DEFAULT_PROP_KEY = 'DRIVEDB_DEFAULT_FOLDER_ID';
+
+  DriveDBInternal_.ERROR_CODES = {
+    LOCK_TIMEOUT: 'LOCK_TIMEOUT',
+    UNIQUE_VIOLATION: 'UNIQUE_VIOLATION',
+    NOT_FOUND: 'NOT_FOUND',
+    VALIDATION_ERROR: 'VALIDATION_ERROR',
+    VERSION_CONFLICT: 'VERSION_CONFLICT',
+    STORAGE_ERROR: 'STORAGE_ERROR',
+    INVALID_ARGUMENT: 'INVALID_ARGUMENT'
+  };
+
+  /**
+   * Create a standardized Error with a `.code` property.
+   * @param {string} code
+   * @param {string} message
+   * @param {Object=} details
+   * @returns {Error}
+   */
+  DriveDBInternal_.makeError = function (code, message, details) {
+    var err = new Error('[' + code + '] ' + message);
+    err.name = 'DriveDBError';
+    err.code = code;
+    if (details !== undefined) {
+      err.details = details;
+    }
+    return err;
+  };
+
+  /**
+   * Deep clone a JSON-serializable value.
+   * @param {*} val
+   * @returns {*}
+   */
+  DriveDBInternal_.clone = function (val) {
+    if (val === undefined || val === null) return val;
+    if (typeof val !== 'object') return val;
+    return JSON.parse(JSON.stringify(val));
+  };
+
+  /**
+   * Measure UTF-8 byte length safely in GAS (no Buffer).
+   * @param {string} str
+   * @returns {number}
+   */
+  DriveDBInternal_.byteLength = function (str) {
+    if (typeof Utilities !== 'undefined' && Utilities.newBlob) {
+      return Utilities.newBlob(str).getBytes().length;
+    }
+    // Fallback estimation for non-GAS test environments
+    var len = 0;
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i);
+      if (code <= 0x7f) len += 1;
+      else if (code <= 0x7ff) len += 2;
+      else if (code >= 0xd800 && code <= 0xdbff) {
+        len += 4;
+        i++;
+      } else len += 3;
+    }
+    return len;
+  };
+
+  /**
+   * Generate a UUID v4 string.
+   * @returns {string}
+   */
+  DriveDBInternal_.uuid = function () {
+    if (typeof Utilities !== 'undefined' && Utilities.getUuid) {
+      return Utilities.getUuid();
+    }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function (c) {
+      var r = (Math.random() * 16) | 0;
+      var v = c === 'x' ? r : (r & 0x3) | 0x8;
+      return v.toString(16);
+    });
+  };
+
+  /**
+   * Generate an ISO timestamp string.
+   * @returns {string}
+   */
+  DriveDBInternal_.nowIso = function () {
+    return new Date().toISOString();
+  };
+
+  // ===== StorageAdapter.gs =====
+  /**
+   * DriveDB - StorageAdapter
+   * Automatically uses Advanced Drive Service v3 (fast) when enabled,
+   * and falls back seamlessly to DriveApp when not enabled.
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.Storage = (function () {
+    function hasDriveV3_() {
+      return (
+        typeof Drive !== 'undefined' &&
+        Drive &&
+        Drive.Files &&
+        typeof Drive.Files.get === 'function' &&
+        typeof Drive.Files.create === 'function' &&
+        typeof Drive.Files.update === 'function'
+      );
+    }
+
+    function createFolder(name, parentFolderId) {
+      if (hasDriveV3_()) {
+        var meta = {
+          name: name,
+          mimeType: 'application/vnd.google-apps.folder'
+        };
+        if (parentFolderId) {
+          meta.parents = [parentFolderId];
+        }
+        var res = Drive.Files.create(meta, null, { fields: 'id,name' });
+        return { id: res.id, name: res.name };
+      }
+      var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+      var folder = parent.createFolder(name);
+      return { id: folder.getId(), name: folder.getName() };
+    }
+
+    function findFolderByName(name, parentFolderId) {
+      var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      if (hasDriveV3_()) {
+        var q =
+          "name = '" +
+          escaped +
+          "' and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+        if (parentFolderId) {
+          q += " and '" + parentFolderId + "' in parents";
+        }
+        var res = Drive.Files.list({
+          q: q,
+          pageSize: 5,
+          fields: 'files(id,name)'
+        });
+        if (res && res.files && res.files.length > 0) {
+          return { id: res.files[0].id, name: res.files[0].name };
+        }
+        return null;
+      }
+      var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+      var it = parent.getFoldersByName(name);
+      if (it.hasNext()) {
+        var f = it.next();
+        return { id: f.getId(), name: f.getName() };
+      }
+      return null;
+    }
+
+    function findFileByName(name, parentFolderId) {
+      var escaped = String(name).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+      if (hasDriveV3_()) {
+        var q = "name = '" + escaped + "' and trashed = false";
+        if (parentFolderId) {
+          q += " and '" + parentFolderId + "' in parents";
+        }
+        var res = Drive.Files.list({
+          q: q,
+          pageSize: 5,
+          fields: 'files(id,name)'
+        });
+        if (res && res.files && res.files.length > 0) {
+          return { id: res.files[0].id, name: res.files[0].name };
+        }
+        return null;
+      }
+      var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+      var it = parent.getFilesByName(name);
+      if (it.hasNext()) {
+        var f = it.next();
+        return { id: f.getId(), name: f.getName() };
+      }
+      return null;
+    }
+
+    function createJsonFile(name, parentFolderId, data) {
+      var text = JSON.stringify(data);
+      if (hasDriveV3_()) {
+        var blob = Utilities.newBlob(text, 'application/json', name);
+        var meta = { name: name, mimeType: 'application/json' };
+        if (parentFolderId) {
+          meta.parents = [parentFolderId];
+        }
+        var created = Drive.Files.create(meta, blob, { fields: 'id,name' });
+        return { id: created.id, name: created.name };
+      }
+      var parent = parentFolderId ? DriveApp.getFolderById(parentFolderId) : DriveApp.getRootFolder();
+      var file = parent.createFile(name, text, MimeType.PLAIN_TEXT);
+      return { id: file.getId(), name: file.getName() };
+    }
+
+    function readJsonFile(fileId) {
+      if (hasDriveV3_()) {
+        try {
+          var content = Drive.Files.get(fileId, { alt: 'media' });
+          if (typeof content === 'string') {
+            return JSON.parse(content);
+          }
+          if (content && typeof content.getDataAsString === 'function') {
+            return JSON.parse(content.getDataAsString());
+          }
+          // Some GAS Drive v3 wrappers already parse JSON responses into objects
+          if (content && typeof content === 'object') {
+            return DriveDBInternal_.clone(content);
+          }
+        } catch (err) {
+          // GAS Advanced Drive v3 throws HttpResponseException with Response Code: 200
+          // when alt=media returns a top-level JSON array (e.g. shards, range indexes).
+          var msg = err && err.message ? String(err.message) : '';
+          if (msg.indexOf('Response Code: 200') === -1) {
+            throw err;
+          }
+        }
+        return JSON.parse(DriveApp.getFileById(fileId).getBlob().getDataAsString());
+      }
+      var text = DriveApp.getFileById(fileId).getBlob().getDataAsString();
+      return JSON.parse(text);
+    }
+
+    function writeJsonFile(fileId, data) {
+      var text = JSON.stringify(data);
+      if (hasDriveV3_()) {
+        var blob = Utilities.newBlob(text, 'application/json');
+        Drive.Files.update({}, fileId, blob, { fields: 'id' });
+        return;
+      }
+      DriveApp.getFileById(fileId).setContent(text);
+    }
+
+    function trashFile(fileId) {
+      if (hasDriveV3_()) {
+        Drive.Files.update({ trashed: true }, fileId, null, { fields: 'id,trashed' });
+        return;
+      }
+      DriveApp.getFileById(fileId).setTrashed(true);
+    }
+
+    function getFileParentId(fileId) {
+      if (hasDriveV3_()) {
+        var res = Drive.Files.get(fileId, { fields: 'parents' });
+        if (res && res.parents && res.parents.length > 0) {
+          return res.parents[0];
+        }
+        return null;
+      }
+      var file = DriveApp.getFileById(fileId);
+      var parents = file.getParents();
+      if (parents.hasNext()) {
+        return parents.next().getId();
+      }
+      return null;
+    }
+
+    function getDriverName() {
+      return hasDriveV3_() ? 'drive_v3' : 'drive_app';
+    }
+
+    return {
+      createFolder: createFolder,
+      findFolderByName: findFolderByName,
+      findFileByName: findFileByName,
+      createJsonFile: createJsonFile,
+      readJsonFile: readJsonFile,
+      writeJsonFile: writeJsonFile,
+      trashFile: trashFile,
+      getFileParentId: getFileParentId,
+      getDriverName: getDriverName
+    };
+  })();
+
+  // ===== CacheLayer.gs =====
+  /**
+   * DriveDB - 2-Layer Cache (L1 Execution RAM + L2 Chunked CacheService)
+   * Safely splits large JSON strings into <= 80 KB chunks (below GAS 100 KB limit)
+   * and namespaces keys by dbId + version to prevent collisions.
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.createCache = function (dbId, enabled) {
+    var ram = {};
+    var isEnabled = enabled !== false;
+    var scriptCache = null;
+
+    function getScriptCache_() {
+      if (!isEnabled) return null;
+      if (scriptCache) return scriptCache;
+      if (typeof CacheService !== 'undefined' && CacheService.getScriptCache) {
+        scriptCache = CacheService.getScriptCache();
+      }
+      return scriptCache;
+    }
+
+    function makeKey_(key) {
+      return 'ddb:' + dbId + ':' + key;
+    }
+
+    /**
+     * Split a string into chunks that each fit within CACHE_CHUNK_BYTES (UTF-8 safe).
+     * @param {string} str
+     * @returns {string[]}
+     */
+    function splitIntoChunks_(str) {
+      var maxBytes = DriveDBInternal_.CACHE_CHUNK_BYTES;
+      if (DriveDBInternal_.byteLength(str) <= maxBytes) {
+        return [str];
+      }
+      var chunks = [];
+      // Conservative char step (~3 bytes/char for Thai/Unicode safety, then trim if needed)
+      var pos = 0;
+      var step = Math.floor(maxBytes / 3);
+      while (pos < str.length) {
+        var end = Math.min(pos + step, str.length);
+        var slice = str.slice(pos, end);
+        while (DriveDBInternal_.byteLength(slice) > maxBytes && end > pos + 1) {
+          end = pos + Math.floor((end - pos) * 0.8);
+          slice = str.slice(pos, end);
+        }
+        chunks.push(slice);
+        pos = end;
+      }
+      return chunks;
+    }
+
+    function get(key) {
+      if (!isEnabled) return null;
+      var fullKey = makeKey_(key);
+      if (Object.prototype.hasOwnProperty.call(ram, fullKey)) {
+        return DriveDBInternal_.clone(ram[fullKey]);
+      }
+      var cache = getScriptCache_();
+      if (!cache) return null;
+      try {
+        var metaRaw = cache.get(fullKey + ':m');
+        if (!metaRaw) return null;
+        var count = parseInt(metaRaw, 10);
+        if (!count || count < 1) return null;
+        var keys = [];
+        for (var i = 0; i < count; i++) {
+          keys.push(fullKey + ':' + i);
+        }
+        var parts = cache.getAll(keys);
+        var joined = '';
+        for (var j = 0; j < count; j++) {
+          var part = parts[keys[j]];
+          if (part === undefined || part === null) {
+            return null; // evicted chunk -> treat as cache miss
+          }
+          joined += part;
+        }
+        var parsed = JSON.parse(joined);
+        ram[fullKey] = parsed;
+        return DriveDBInternal_.clone(parsed);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    function set(key, value, ttlSec) {
+      if (!isEnabled) return;
+      var fullKey = makeKey_(key);
+      ram[fullKey] = DriveDBInternal_.clone(value);
+      var cache = getScriptCache_();
+      if (!cache) return;
+      try {
+        var text = JSON.stringify(value);
+        var chunks = splitIntoChunks_(text);
+        // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
+        if (chunks.length > 25) return;
+        var map = {};
+        map[fullKey + ':m'] = String(chunks.length);
+        for (var i = 0; i < chunks.length; i++) {
+          map[fullKey + ':' + i] = chunks[i];
+        }
+        cache.putAll(map, ttlSec || DriveDBInternal_.CACHE_TTL_SEC);
+      } catch (e) {
+        // Cache failure must never break DB operations
+      }
+    }
+
+    function remove(key) {
+      var fullKey = makeKey_(key);
+      delete ram[fullKey];
+      var cache = getScriptCache_();
+      if (!cache) return;
+      try {
+        var metaRaw = cache.get(fullKey + ':m');
+        var keys = [fullKey + ':m'];
+        if (metaRaw) {
+          var count = parseInt(metaRaw, 10);
+          for (var i = 0; i < count; i++) {
+            keys.push(fullKey + ':' + i);
+          }
+        }
+        cache.removeAll(keys);
+      } catch (e) {
+        // ignore
+      }
+    }
+
+    function clearRam() {
+      ram = {};
+    }
+
+    return {
+      get: get,
+      set: set,
+      remove: remove,
+      clearRam: clearRam
+    };
+  };
+
+  // ===== IndexEngine.gs =====
+  /**
+   * DriveDB - IndexEngine
+   * Supports 4 index types:
+   *  - Primary Key index:  { id: [shardNo, arrayPos] }
+   *  - Unique index:       { valueKey: id }
+   *  - Inverted index:     { valueKey: [id1, id2, ...] }
+   *  - Range index:        sorted array [[comparableValue, id], ...]
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.IndexEngine = (function () {
+    function isNullish_(v) {
+      return v === undefined || v === null;
+    }
+
+    function toKey_(v) {
+      if (isNullish_(v)) return '__NULL__';
+      if (typeof v === 'object') return JSON.stringify(v);
+      return String(v);
+    }
+
+    function toComparable_(v) {
+      if (isNullish_(v)) return null;
+      if (typeof v === 'number') return v;
+      if (v instanceof Date) return v.getTime();
+      return String(v);
+    }
+
+    function compareVals_(a, b) {
+      if (a === b) return 0;
+      if (typeof a === 'number' && typeof b === 'number') {
+        return a < b ? -1 : 1;
+      }
+      var sa = String(a);
+      var sb = String(b);
+      return sa < sb ? -1 : 1;
+    }
+
+    function comparePair_(a, b) {
+      var c = compareVals_(a[0], b[0]);
+      if (c !== 0) return c;
+      return String(a[1]) < String(b[1]) ? -1 : String(a[1]) > String(b[1]) ? 1 : 0;
+    }
+
+    /**
+     * Binary search lower bound for value in sorted [[val, id], ...] array.
+     */
+    function lowerBound_(arr, target) {
+      var lo = 0;
+      var hi = arr.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (compareVals_(arr[mid][0], target) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    }
+
+    /**
+     * Binary search upper bound for value in sorted [[val, id], ...] array.
+     */
+    function upperBound_(arr, target) {
+      var lo = 0;
+      var hi = arr.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (compareVals_(arr[mid][0], target) <= 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      return lo;
+    }
+
+    function rangeInsert_(arr, val, id) {
+      var cVal = toComparable_(val);
+      if (cVal === null) return;
+      var pair = [cVal, String(id)];
+      var lo = 0;
+      var hi = arr.length;
+      while (lo < hi) {
+        var mid = (lo + hi) >> 1;
+        if (comparePair_(arr[mid], pair) < 0) {
+          lo = mid + 1;
+        } else {
+          hi = mid;
+        }
+      }
+      arr.splice(lo, 0, pair);
+    }
+
+    function rangeRemove_(arr, val, id) {
+      var cVal = toComparable_(val);
+      if (cVal === null) return;
+      var sid = String(id);
+      var lo = lowerBound_(arr, cVal);
+      for (var i = lo; i < arr.length && compareVals_(arr[i][0], cVal) === 0; i++) {
+        if (String(arr[i][1]) === sid) {
+          arr.splice(i, 1);
+          return;
+        }
+      }
+    }
+
+    function rangeQuery_(arr, cond) {
+      var start = 0;
+      var end = arr.length;
+      if (cond.gt !== undefined) {
+        start = Math.max(start, upperBound_(arr, toComparable_(cond.gt)));
+      }
+      if (cond.gte !== undefined) {
+        start = Math.max(start, lowerBound_(arr, toComparable_(cond.gte)));
+      }
+      if (cond.lt !== undefined) {
+        end = Math.min(end, lowerBound_(arr, toComparable_(cond.lt)));
+      }
+      if (cond.lte !== undefined) {
+        end = Math.min(end, upperBound_(arr, toComparable_(cond.lte)));
+      }
+      var ids = [];
+      for (var i = start; i < end; i++) {
+        ids.push(arr[i][1]);
+      }
+      return ids;
+    }
+
+    function invertedAdd_(idx, val, id) {
+      if (isNullish_(val)) return;
+      var key = toKey_(val);
+      var sid = String(id);
+      if (!idx[key]) {
+        idx[key] = [sid];
+        return;
+      }
+      if (idx[key].indexOf(sid) === -1) {
+        idx[key].push(sid);
+      }
+    }
+
+    function invertedRemove_(idx, val, id) {
+      if (isNullish_(val)) return;
+      var key = toKey_(val);
+      var list = idx[key];
+      if (!list) return;
+      var sid = String(id);
+      var pos = list.indexOf(sid);
+      if (pos !== -1) {
+        list.splice(pos, 1);
+      }
+      if (list.length === 0) {
+        delete idx[key];
+      }
+    }
+
+    function uniqueCheck_(idx, val, ignoreId) {
+      if (isNullish_(val)) return;
+      var key = toKey_(val);
+      var existing = idx[key];
+      if (existing !== undefined && String(existing) !== String(ignoreId)) {
+        throw DriveDBInternal_.makeError(
+          DriveDBInternal_.ERROR_CODES.UNIQUE_VIOLATION,
+          'Duplicate unique value: ' + key,
+          { value: val, existingId: existing }
+        );
+      }
+    }
+
+    function uniqueSet_(idx, val, id) {
+      if (isNullish_(val)) return;
+      idx[toKey_(val)] = String(id);
+    }
+
+    function uniqueRemove_(idx, val, id) {
+      if (isNullish_(val)) return;
+      var key = toKey_(val);
+      if (idx[key] !== undefined && String(idx[key]) === String(id)) {
+        delete idx[key];
+      }
+    }
+
+    function intersectIds_(lists) {
+      if (!lists || lists.length === 0) return null;
+      lists.sort(function (a, b) {
+        return a.length - b.length;
+      });
+      if (lists[0].length === 0) return [];
+      var set = {};
+      for (var i = 0; i < lists[0].length; i++) {
+        set[lists[0][i]] = true;
+      }
+      for (var l = 1; l < lists.length; l++) {
+        var nextSet = {};
+        var current = lists[l];
+        for (var j = 0; j < current.length; j++) {
+          var id = current[j];
+          if (set[id]) nextSet[id] = true;
+        }
+        set = nextSet;
+      }
+      return Object.keys(set);
+    }
+
+    function matchesFilter_(record, filter) {
+      if (!filter) return true;
+      var fields = Object.keys(filter);
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        var expected = filter[field];
+        var actual = record[field];
+        if (expected !== null && typeof expected === 'object' && !(expected instanceof Date)) {
+          if (expected.eq !== undefined && actual !== expected.eq) return false;
+          if (expected.ne !== undefined && actual === expected.ne) return false;
+          if (expected.in !== undefined && expected.in.indexOf(actual) === -1) return false;
+          if (expected.gt !== undefined && !(toComparable_(actual) > toComparable_(expected.gt))) return false;
+          if (expected.gte !== undefined && !(toComparable_(actual) >= toComparable_(expected.gte))) return false;
+          if (expected.lt !== undefined && !(toComparable_(actual) < toComparable_(expected.lt))) return false;
+          if (expected.lte !== undefined && !(toComparable_(actual) <= toComparable_(expected.lte))) return false;
+          if (expected.contains !== undefined) {
+            if (isNullish_(actual) || String(actual).toLowerCase().indexOf(String(expected.contains).toLowerCase()) === -1) {
+              return false;
+            }
+          }
+          if (expected.startsWith !== undefined) {
+            if (isNullish_(actual) || String(actual).toLowerCase().indexOf(String(expected.startsWith).toLowerCase()) !== 0) {
+              return false;
+            }
+          }
+        } else {
+          if (actual !== expected) return false;
+        }
+      }
+      return true;
+    }
+
+    return {
+      toKey: toKey_,
+      toComparable: toComparable_,
+      compareVals: compareVals_,
+      comparePair: comparePair_,
+      rangeInsert: rangeInsert_,
+      rangeRemove: rangeRemove_,
+      rangeQuery: rangeQuery_,
+      invertedAdd: invertedAdd_,
+      invertedRemove: invertedRemove_,
+      uniqueCheck: uniqueCheck_,
+      uniqueSet: uniqueSet_,
+      uniqueRemove: uniqueRemove_,
+      intersectIds: intersectIds_,
+      matchesFilter: matchesFilter_
+    };
+  })();
+
+  // ===== Table.gs =====
+  /**
+   * DriveDB - Table Engine
+   * Handles sharding, CRUD, Query Planner, LockService, soft delete (tombstone),
+   * compact(), rebuildIndex(), healthCheck(), and Schema evolution.
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.createTable = function (dbContext, tableName) {
+    var Storage = DriveDBInternal_.Storage;
+    var Idx = DriveDBInternal_.IndexEngine;
+    var ERR = DriveDBInternal_.ERROR_CODES;
+    var cache = dbContext.cache;
+    var lockTimeout = dbContext.options.lockTimeoutMs || DriveDBInternal_.DEFAULT_LOCK_TIMEOUT_MS;
+
+    function withLock_(fn) {
+      var hasLockService = typeof LockService !== 'undefined' && LockService.getScriptLock;
+      if (!hasLockService) {
+        return fn();
+      }
+      var lock = LockService.getScriptLock();
+      if (!lock.tryLock(lockTimeout)) {
+        throw DriveDBInternal_.makeError(
+          ERR.LOCK_TIMEOUT,
+          'Could not acquire lock for table "' + tableName + '" within ' + lockTimeout + 'ms'
+        );
+      }
+      try {
+        return fn();
+      } finally {
+        lock.releaseLock();
+      }
+    }
+
+    function getTableInfo_() {
+      var manifest = dbContext.getManifest();
+      var info = manifest.tables[tableName];
+      if (!info) {
+        dbContext.defineTable(tableName, {});
+        manifest = dbContext.getManifest();
+        info = manifest.tables[tableName];
+      }
+      return info;
+    }
+
+    function metaCacheKey_() {
+      return 't:' + tableName + ':meta';
+    }
+
+    function loadMeta_(forceFresh) {
+      var info = getTableInfo_();
+      if (!forceFresh) {
+        var cached = cache.get(metaCacheKey_());
+        if (cached) return cached;
+      }
+      var meta = Storage.readJsonFile(info.metaFileId);
+      cache.set(metaCacheKey_(), meta);
+      return meta;
+    }
+
+    function saveMeta_(meta) {
+      var info = getTableInfo_();
+      meta.updatedAt = DriveDBInternal_.nowIso();
+      Storage.writeJsonFile(info.metaFileId, meta);
+      cache.set(metaCacheKey_(), meta);
+    }
+
+    function getIndexVersion_(meta, fileKey) {
+      if (meta.indexVersions && meta.indexVersions[fileKey] !== undefined) {
+        return meta.indexVersions[fileKey];
+      }
+      return meta.version || 1;
+    }
+
+    function idxCacheKey_(meta, fileKey) {
+      return 't:' + tableName + ':' + fileKey + ':v' + getIndexVersion_(meta, fileKey);
+    }
+
+    function ensureBundleShape_(bundle, schema) {
+      var b = bundle && typeof bundle === 'object' ? bundle : {};
+      if (!b.pk || typeof b.pk !== 'object') b.pk = {};
+      if (!b.unique || typeof b.unique !== 'object') b.unique = {};
+      if (!b.inverted || typeof b.inverted !== 'object') b.inverted = {};
+      if (!b.range || typeof b.range !== 'object') b.range = {};
+      if (schema) {
+        for (var u = 0; u < schema.unique.length; u++) {
+          var uf = schema.unique[u];
+          if (!b.unique[uf]) b.unique[uf] = {};
+        }
+        for (var ix = 0; ix < schema.indexes.length; ix++) {
+          var f = schema.indexes[ix];
+          if (!b.inverted[f]) b.inverted[f] = {};
+        }
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+          var rf = schema.rangeIndexes[rg];
+          if (!Array.isArray(b.range[rf])) b.range[rf] = [];
+        }
+      }
+      return b;
+    }
+
+    function loadBundle_(meta, schema, forceFresh) {
+      var info = getTableInfo_();
+      var fileId = meta.indexFiles.bundle;
+      if (!fileId) {
+        // Auto-migrate legacy per-field index files (if any) into a single bundle file
+        var migrated = ensureBundleShape_({}, schema);
+        if (meta.indexFiles.pk) {
+          migrated.pk = Storage.readJsonFile(meta.indexFiles.pk) || {};
+        }
+        if (schema) {
+          for (var u = 0; u < schema.unique.length; u++) {
+            var uf = schema.unique[u];
+            var uk = 'u_' + uf;
+            if (meta.indexFiles[uk]) migrated.unique[uf] = Storage.readJsonFile(meta.indexFiles[uk]) || {};
+          }
+          for (var ix = 0; ix < schema.indexes.length; ix++) {
+            var f = schema.indexes[ix];
+            var ik = 'i_' + f;
+            if (meta.indexFiles[ik]) migrated.inverted[f] = Storage.readJsonFile(meta.indexFiles[ik]) || {};
+          }
+          for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+            var rf = schema.rangeIndexes[rg];
+            var rk = 'r_' + rf;
+            if (meta.indexFiles[rk]) migrated.range[rf] = Storage.readJsonFile(meta.indexFiles[rk]) || [];
+          }
+        }
+        var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, migrated);
+        meta.indexFiles.bundle = fNew.id;
+        if (!meta.indexVersions) meta.indexVersions = {};
+        meta.indexVersions.bundle = 1;
+        saveMeta_(meta);
+        cache.set(idxCacheKey_(meta, 'bundle'), migrated);
+        return migrated;
+      }
+      if (!forceFresh) {
+        var cached = cache.get(idxCacheKey_(meta, 'bundle'));
+        if (cached !== null) return ensureBundleShape_(cached, schema);
+      }
+      var data = ensureBundleShape_(Storage.readJsonFile(fileId), schema);
+      cache.set(idxCacheKey_(meta, 'bundle'), data);
+      return data;
+    }
+
+    function saveBundle_(meta, bundle) {
+      var info = getTableInfo_();
+      if (!meta.indexVersions) meta.indexVersions = {};
+      meta.indexVersions.bundle = getIndexVersion_(meta, 'bundle') + 1;
+      if (!meta.indexFiles.bundle) {
+        var fNew = Storage.createJsonFile('_idx_bundle.json', info.folderId, bundle);
+        meta.indexFiles.bundle = fNew.id;
+      } else {
+        Storage.writeJsonFile(meta.indexFiles.bundle, bundle);
+      }
+      // Write-through cache under the new version key so immediate reads hit L1/L2
+      cache.set(idxCacheKey_(meta, 'bundle'), bundle);
+      return meta.indexFiles.bundle;
+    }
+
+    function loadIndex_(meta, fileKey, fileName, defaultVal, forceFresh) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var bundle = loadBundle_(meta, schema, forceFresh);
+      if (fileKey === 'pk') return bundle.pk;
+      if (fileKey.indexOf('u_') === 0) return bundle.unique[fileKey.slice(2)] || defaultVal;
+      if (fileKey.indexOf('i_') === 0) return bundle.inverted[fileKey.slice(2)] || defaultVal;
+      if (fileKey.indexOf('r_') === 0) return bundle.range[fileKey.slice(2)] || defaultVal;
+      return defaultVal;
+    }
+
+    function loadShard_(meta, shardNo, forceFresh) {
+      var shardKey = String(shardNo);
+      var fileId = meta.shards[shardKey];
+      if (!fileId) {
+        return [];
+      }
+      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + (meta.shardVersions[shardKey] || 1);
+      if (!forceFresh) {
+        var cached = cache.get(cKey);
+        if (cached !== null) return cached;
+      }
+      var rows = Storage.readJsonFile(fileId);
+      cache.set(cKey, rows);
+      return rows;
+    }
+
+    function saveShard_(meta, shardNo, rows) {
+      var info = getTableInfo_();
+      var shardKey = String(shardNo);
+      if (!meta.shards[shardKey]) {
+        var created = Storage.createJsonFile('shard_' + shardNo + '.json', info.folderId, rows);
+        meta.shards[shardKey] = created.id;
+        meta.shardVersions[shardKey] = 1;
+      } else {
+        Storage.writeJsonFile(meta.shards[shardKey], rows);
+        meta.shardVersions[shardKey] = (meta.shardVersions[shardKey] || 0) + 1;
+      }
+      var cKey = 't:' + tableName + ':s' + shardNo + ':v' + meta.shardVersions[shardKey];
+      cache.set(cKey, rows);
+    }
+
+    function getSchema_(info) {
+      var s = info.schema || {};
+      return {
+        primaryKey: s.primaryKey || 'id',
+        autoId: s.autoId || 'uuid',
+        unique: s.unique || [],
+        indexes: s.indexes || [],
+        rangeIndexes: s.rangeIndexes || [],
+        shardSize: s.shardSize || DriveDBInternal_.DEFAULT_SHARD_SIZE,
+        timestamps: s.timestamps !== false,
+        required: s.required || [],
+        defaults: s.defaults || {}
+      };
+    }
+
+    function applyDefaultsAndValidate_(record, schema, meta, isInsert) {
+      var out = DriveDBInternal_.clone(record);
+      if (!out || typeof out !== 'object' || Array.isArray(out)) {
+        throw DriveDBInternal_.makeError(ERR.VALIDATION_ERROR, 'Record must be a plain object');
+      }
+      if (isInsert) {
+        var defKeys = Object.keys(schema.defaults);
+        for (var d = 0; d < defKeys.length; d++) {
+          var dk = defKeys[d];
+          if (out[dk] === undefined) {
+            out[dk] = DriveDBInternal_.clone(schema.defaults[dk]);
+          }
+        }
+        if (out[schema.primaryKey] === undefined || out[schema.primaryKey] === null || out[schema.primaryKey] === '') {
+          if (schema.autoId === 'seq') {
+            meta.nextSeqId = (meta.nextSeqId || 0) + 1;
+            out[schema.primaryKey] = String(meta.nextSeqId);
+          } else {
+            out[schema.primaryKey] = DriveDBInternal_.uuid();
+          }
+        } else {
+          out[schema.primaryKey] = String(out[schema.primaryKey]);
+        }
+        if (schema.timestamps) {
+          var now = DriveDBInternal_.nowIso();
+          if (!out._createdAt) out._createdAt = now;
+          out._updatedAt = now;
+        }
+        out._v = 1;
+      }
+      for (var r = 0; r < schema.required.length; r++) {
+        var req = schema.required[r];
+        if (out[req] === undefined || out[req] === null || out[req] === '') {
+          throw DriveDBInternal_.makeError(
+            ERR.VALIDATION_ERROR,
+            'Missing required field "' + req + '" in table "' + tableName + '"'
+          );
+        }
+      }
+      return out;
+    }
+
+    function stripInternal_(row, selectFields) {
+      if (!row) return null;
+      if (selectFields && selectFields.length > 0) {
+        var picked = {};
+        for (var i = 0; i < selectFields.length; i++) {
+          var f = selectFields[i];
+          if (row[f] !== undefined) picked[f] = row[f];
+        }
+        return picked;
+      }
+      var copy = DriveDBInternal_.clone(row);
+      delete copy._d;
+      return copy;
+    }
+
+    function loadAllActiveRows_(meta, pkIdx, forceFresh) {
+      var rows = [];
+      var shardNos = Object.keys(meta.shards);
+      shardNos.sort(function (a, b) {
+        return Number(a) - Number(b);
+      });
+      for (var s = 0; s < shardNos.length; s++) {
+        var shardRows = loadShard_(meta, Number(shardNos[s]), forceFresh);
+        for (var r = 0; r < shardRows.length; r++) {
+          if (!shardRows[r]._d) rows.push(shardRows[r]);
+        }
+      }
+      return rows;
+    }
+
+    function fetchRowsByIds_(meta, pkIdx, ids) {
+      var byShard = {};
+      for (var i = 0; i < ids.length; i++) {
+        var loc = pkIdx[String(ids[i])];
+        if (!loc) continue;
+        var sNo = loc[0];
+        var pos = loc[1];
+        if (!byShard[sNo]) byShard[sNo] = [];
+        byShard[sNo].push(pos);
+      }
+      var result = [];
+      var shardKeys = Object.keys(byShard);
+      for (var s = 0; s < shardKeys.length; s++) {
+        var shardNo = Number(shardKeys[s]);
+        var shardRows = loadShard_(meta, shardNo, false);
+        var positions = byShard[shardKeys[s]];
+        for (var p = 0; p < positions.length; p++) {
+          var row = shardRows[positions[p]];
+          if (row && !row._d) result.push(row);
+        }
+      }
+      return result;
+    }
+
+    function applySortSlice_(rows, options) {
+      var out = rows.slice();
+      if (options && options.orderBy) {
+        var field = options.orderBy;
+        var dir = String(options.order || 'asc').toLowerCase() === 'desc' ? -1 : 1;
+        out.sort(function (a, b) {
+          var va = a[field];
+          var vb = b[field];
+          if (va === vb) return 0;
+          if (va === undefined || va === null) return 1;
+          if (vb === undefined || vb === null) return -1;
+          return Idx.compareVals(Idx.toComparable(va), Idx.toComparable(vb)) * dir;
+        });
+      }
+      var offset = (options && options.offset) || 0;
+      var limit = options && options.limit !== undefined ? options.limit : out.length;
+      var sliced = out.slice(offset, offset + limit);
+      var selectFields = options && options.select ? options.select : null;
+      var mapped = [];
+      for (var i = 0; i < sliced.length; i++) {
+        mapped.push(stripInternal_(sliced[i], selectFields));
+      }
+      return mapped;
+    }
+
+    function loadAllIndexes_(meta, schema, forceFresh) {
+      return loadBundle_(meta, schema, forceFresh);
+    }
+
+    function saveAllIndexes_(meta, schema, indexes) {
+      saveBundle_(meta, ensureBundleShape_(indexes, schema));
+    }
+
+    function insertManyInternal_(records) {
+      if (!Array.isArray(records)) {
+        throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'insertMany expects an array of records');
+      }
+      if (records.length === 0) return [];
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+        var indexes = loadAllIndexes_(meta, schema, false);
+
+        var shardNo = meta.activeShard || 1;
+        var activeShard = loadShard_(meta, shardNo, false);
+        var dirtyShards = {};
+        dirtyShards[shardNo] = activeShard;
+
+        var inserted = [];
+        for (var i = 0; i < records.length; i++) {
+          var doc = applyDefaultsAndValidate_(records[i], schema, meta, true);
+          var id = String(doc[schema.primaryKey]);
+          if (indexes.pk[id]) {
+            throw DriveDBInternal_.makeError(
+              ERR.UNIQUE_VIOLATION,
+              'Duplicate primary key "' + id + '" in table "' + tableName + '"',
+              { id: id }
+            );
+          }
+          for (var u = 0; u < schema.unique.length; u++) {
+            var uf = schema.unique[u];
+            Idx.uniqueCheck(indexes.unique[uf], doc[uf], id);
+          }
+
+          if (activeShard.length >= schema.shardSize) {
+            shardNo += 1;
+            activeShard = loadShard_(meta, shardNo, false);
+            dirtyShards[shardNo] = activeShard;
+          }
+          var pos = activeShard.length;
+          activeShard.push(doc);
+          indexes.pk[id] = [shardNo, pos];
+
+          for (var u2 = 0; u2 < schema.unique.length; u2++) {
+            var uf2 = schema.unique[u2];
+            Idx.uniqueSet(indexes.unique[uf2], doc[uf2], id);
+          }
+          for (var ix = 0; ix < schema.indexes.length; ix++) {
+            var f = schema.indexes[ix];
+            Idx.invertedAdd(indexes.inverted[f], doc[f], id);
+          }
+          for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+            var rf = schema.rangeIndexes[rg];
+            Idx.rangeInsert(indexes.range[rf], doc[rf], id);
+          }
+
+          meta.rowCount = (meta.rowCount || 0) + 1;
+          inserted.push(stripInternal_(doc));
+        }
+
+        meta.activeShard = shardNo;
+        meta.version = (meta.version || 0) + 1;
+
+        var dirtyKeys = Object.keys(dirtyShards);
+        for (var d = 0; d < dirtyKeys.length; d++) {
+          saveShard_(meta, Number(dirtyKeys[d]), dirtyShards[dirtyKeys[d]]);
+        }
+        saveAllIndexes_(meta, schema, indexes);
+        saveMeta_(meta);
+        return inserted;
+      });
+    }
+
+    function insert(record) {
+      return insertManyInternal_([record])[0];
+    }
+
+    function insertMany(records) {
+      return insertManyInternal_(records);
+    }
+
+    function findById(id, options) {
+      if (id === undefined || id === null) return null;
+      var meta = loadMeta_(false);
+      var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
+      var loc = pk[String(id)];
+      if (!loc) return null;
+      var shardRows = loadShard_(meta, loc[0], false);
+      var row = shardRows[loc[1]];
+      if (!row || row._d) return null;
+      return stripInternal_(row, options && options.select ? options.select : null);
+    }
+
+    function findUnique(field, value, options) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      if (schema.unique.indexOf(field) !== -1) {
+        var meta = loadMeta_(false);
+        var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+        var id = uIdx[Idx.toKey(value)];
+        if (!id) return null;
+        return findById(id, options);
+      }
+      var filter = {};
+      filter[field] = value;
+      return findOne(filter, options);
+    }
+
+    function where(filter, options) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMeta_(false);
+      var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, false);
+      var filterObj = filter || {};
+      var fields = Object.keys(filterObj);
+
+      var candidateLists = [];
+
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        var val = filterObj[field];
+
+        if (field === schema.primaryKey && (typeof val !== 'object' || val === null)) {
+          var found = pk[String(val)] ? [String(val)] : [];
+          candidateLists.push(found);
+          continue;
+        }
+
+        if (schema.unique.indexOf(field) !== -1 && (typeof val !== 'object' || val === null)) {
+          var uIdx = loadIndex_(meta, 'u_' + field, '_idx_u_' + field + '.json', {}, false);
+          var uid = uIdx[Idx.toKey(val)];
+          candidateLists.push(uid ? [String(uid)] : []);
+          continue;
+        }
+
+        if (schema.indexes.indexOf(field) !== -1) {
+          if (val !== null && typeof val === 'object' && Array.isArray(val.in)) {
+            var invIdxIn = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+            var unionSet = {};
+            for (var k = 0; k < val.in.length; k++) {
+              var idsForVal = invIdxIn[Idx.toKey(val.in[k])] || [];
+              for (var m = 0; m < idsForVal.length; m++) {
+                unionSet[idsForVal[m]] = true;
+              }
+            }
+            candidateLists.push(Object.keys(unionSet));
+            continue;
+          } else if (typeof val !== 'object' || val === null) {
+            var invIdx = loadIndex_(meta, 'i_' + field, '_idx_' + field + '.json', {}, false);
+            candidateLists.push((invIdx[Idx.toKey(val)] || []).slice());
+            continue;
+          }
+        }
+
+        if (
+          schema.rangeIndexes.indexOf(field) !== -1 &&
+          val !== null &&
+          typeof val === 'object' &&
+          (val.gt !== undefined || val.gte !== undefined || val.lt !== undefined || val.lte !== undefined)
+        ) {
+          var rIdx = loadIndex_(meta, 'r_' + field, '_idx_r_' + field + '.json', [], false);
+          candidateLists.push(Idx.rangeQuery(rIdx, val));
+        }
+      }
+
+      var candidateIds = candidateLists.length > 0 ? Idx.intersectIds(candidateLists) : null;
+      var rows;
+      if (candidateIds !== null) {
+        rows = fetchRowsByIds_(meta, pk, candidateIds);
+      } else {
+        rows = loadAllActiveRows_(meta, pk, false);
+      }
+
+      var matched = [];
+      for (var r = 0; r < rows.length; r++) {
+        if (Idx.matchesFilter(rows[r], filterObj)) {
+          matched.push(rows[r]);
+        }
+      }
+      return applySortSlice_(matched, options);
+    }
+
+    function findOne(filter, options) {
+      var opts = DriveDBInternal_.clone(options || {});
+      opts.limit = 1;
+      var res = where(filter, opts);
+      return res.length > 0 ? res[0] : null;
+    }
+
+    function count(filter) {
+      if (!filter || Object.keys(filter).length === 0) {
+        return loadMeta_(false).rowCount || 0;
+      }
+      return where(filter).length;
+    }
+
+    function update(id, patch, options) {
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+        var indexes = loadBundle_(meta, schema, false);
+        var sid = String(id);
+        var loc = indexes.pk[sid];
+        if (!loc) {
+          throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + sid + '" not found in "' + tableName + '"');
+        }
+        var shardNo = loc[0];
+        var pos = loc[1];
+        var shardRows = loadShard_(meta, shardNo, false);
+        var existing = shardRows[pos];
+        if (!existing || existing._d) {
+          throw DriveDBInternal_.makeError(ERR.NOT_FOUND, 'Record "' + sid + '" not found in "' + tableName + '"');
+        }
+
+        if (options && options.expectedVersion !== undefined && existing._v !== options.expectedVersion) {
+          throw DriveDBInternal_.makeError(
+            ERR.VERSION_CONFLICT,
+            'Version conflict for record "' + sid + '"',
+            { expected: options.expectedVersion, actual: existing._v }
+          );
+        }
+
+        var oldCopy = DriveDBInternal_.clone(existing);
+        var updated = DriveDBInternal_.clone(existing);
+        var patchKeys = Object.keys(patch || {});
+        for (var i = 0; i < patchKeys.length; i++) {
+          var pkField = patchKeys[i];
+          if (pkField === schema.primaryKey || pkField === '_createdAt' || pkField === '_v' || pkField === '_d') {
+            continue;
+          }
+          updated[pkField] = patch[pkField];
+        }
+
+        if (schema.timestamps) {
+          updated._updatedAt = DriveDBInternal_.nowIso();
+        }
+        updated._v = (existing._v || 1) + 1;
+
+        applyDefaultsAndValidate_(updated, schema, meta, false);
+
+        // Update unique/inverted/range indexes in memory inside the bundle (single write!)
+        for (var u = 0; u < schema.unique.length; u++) {
+          var uf = schema.unique[u];
+          if (updated[uf] !== oldCopy[uf]) {
+            Idx.uniqueCheck(indexes.unique[uf], updated[uf], sid);
+          }
+        }
+        var indexChanged = false;
+        for (var u2 = 0; u2 < schema.unique.length; u2++) {
+          var uf2 = schema.unique[u2];
+          if (updated[uf2] !== oldCopy[uf2]) {
+            Idx.uniqueRemove(indexes.unique[uf2], oldCopy[uf2], sid);
+            Idx.uniqueSet(indexes.unique[uf2], updated[uf2], sid);
+            indexChanged = true;
+          }
+        }
+        for (var ix = 0; ix < schema.indexes.length; ix++) {
+          var f = schema.indexes[ix];
+          if (updated[f] !== oldCopy[f]) {
+            Idx.invertedRemove(indexes.inverted[f], oldCopy[f], sid);
+            Idx.invertedAdd(indexes.inverted[f], updated[f], sid);
+            indexChanged = true;
+          }
+        }
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+          var rf = schema.rangeIndexes[rg];
+          if (updated[rf] !== oldCopy[rf]) {
+            Idx.rangeRemove(indexes.range[rf], oldCopy[rf], sid);
+            Idx.rangeInsert(indexes.range[rf], updated[rf], sid);
+            indexChanged = true;
+          }
+        }
+
+        shardRows[pos] = updated;
+        meta.version = (meta.version || 0) + 1;
+
+        saveShard_(meta, shardNo, shardRows);
+        if (indexChanged) {
+          saveBundle_(meta, indexes);
+        }
+        saveMeta_(meta);
+        return stripInternal_(updated);
+      });
+    }
+
+    function upsert(record) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var id = record && record[schema.primaryKey];
+      if (id !== undefined && id !== null && findById(id) !== null) {
+        return update(id, record);
+      }
+      return insert(record);
+    }
+
+    function remove(id) {
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+        var indexes = loadAllIndexes_(meta, schema, false);
+        var sid = String(id);
+        var loc = indexes.pk[sid];
+        if (!loc) return false;
+
+        var shardNo = loc[0];
+        var pos = loc[1];
+        var shardRows = loadShard_(meta, shardNo, false);
+        var existing = shardRows[pos];
+        if (!existing || existing._d) return false;
+
+        existing._d = 1;
+        if (schema.timestamps) {
+          existing._updatedAt = DriveDBInternal_.nowIso();
+        }
+        delete indexes.pk[sid];
+
+        for (var u = 0; u < schema.unique.length; u++) {
+          var uf = schema.unique[u];
+          Idx.uniqueRemove(indexes.unique[uf], existing[uf], sid);
+        }
+        for (var ix = 0; ix < schema.indexes.length; ix++) {
+          var f = schema.indexes[ix];
+          Idx.invertedRemove(indexes.inverted[f], existing[f], sid);
+        }
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) {
+          var rf = schema.rangeIndexes[rg];
+          Idx.rangeRemove(indexes.range[rf], existing[rf], sid);
+        }
+
+        meta.rowCount = Math.max(0, (meta.rowCount || 0) - 1);
+        meta.tombstones = (meta.tombstones || 0) + 1;
+        meta.version = (meta.version || 0) + 1;
+
+        saveShard_(meta, shardNo, shardRows);
+        saveAllIndexes_(meta, schema, indexes);
+        saveMeta_(meta);
+        return true;
+      });
+    }
+
+    function rebuildIndex() {
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+
+        var pk = {};
+        var unique = {};
+        var inverted = {};
+        var range = {};
+        for (var u = 0; u < schema.unique.length; u++) unique[schema.unique[u]] = {};
+        for (var ix = 0; ix < schema.indexes.length; ix++) inverted[schema.indexes[ix]] = {};
+        for (var rg = 0; rg < schema.rangeIndexes.length; rg++) range[schema.rangeIndexes[rg]] = [];
+
+        var activeCount = 0;
+        var tombstoneCount = 0;
+        var shardNos = Object.keys(meta.shards).sort(function (a, b) {
+          return Number(a) - Number(b);
+        });
+
+        for (var s = 0; s < shardNos.length; s++) {
+          var shardNo = Number(shardNos[s]);
+          var rows = loadShard_(meta, shardNo, true);
+          for (var pos = 0; pos < rows.length; pos++) {
+            var row = rows[pos];
+            if (row._d) {
+              tombstoneCount++;
+              continue;
+            }
+            var id = String(row[schema.primaryKey]);
+            pk[id] = [shardNo, pos];
+            activeCount++;
+            for (var u2 = 0; u2 < schema.unique.length; u2++) {
+              var uf = schema.unique[u2];
+              Idx.uniqueSet(unique[uf], row[uf], id);
+            }
+            for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
+              var f = schema.indexes[ix2];
+              Idx.invertedAdd(inverted[f], row[f], id);
+            }
+            for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
+              var rf = schema.rangeIndexes[rg2];
+              Idx.rangeInsert(range[rf], row[rf], id);
+            }
+          }
+        }
+
+        meta.rowCount = activeCount;
+        meta.tombstones = tombstoneCount;
+        meta.version = (meta.version || 0) + 1;
+
+        saveAllIndexes_(meta, schema, { pk: pk, unique: unique, inverted: inverted, range: range });
+        saveMeta_(meta);
+        return { rowCount: activeCount, tombstones: tombstoneCount, shards: shardNos.length };
+      });
+    }
+
+    function compact() {
+      return withLock_(function () {
+        var info = getTableInfo_();
+        var schema = getSchema_(info);
+        var meta = loadMeta_(true);
+
+        var allRows = [];
+        var shardNos = Object.keys(meta.shards).sort(function (a, b) {
+          return Number(a) - Number(b);
+        });
+        for (var s = 0; s < shardNos.length; s++) {
+          var rows = loadShard_(meta, Number(shardNos[s]), false);
+          for (var r = 0; r < rows.length; r++) {
+            if (!rows[r]._d) allRows.push(rows[r]);
+          }
+        }
+
+        var bundle = ensureBundleShape_({}, schema);
+        var newShardCount = Math.max(1, Math.ceil(allRows.length / schema.shardSize));
+        for (var n = 1; n <= newShardCount; n++) {
+          var chunk = allRows.slice((n - 1) * schema.shardSize, n * schema.shardSize);
+          saveShard_(meta, n, chunk);
+          for (var pos = 0; pos < chunk.length; pos++) {
+            var row = chunk[pos];
+            var id = String(row[schema.primaryKey]);
+            bundle.pk[id] = [n, pos];
+            for (var u2 = 0; u2 < schema.unique.length; u2++) {
+              var uf = schema.unique[u2];
+              Idx.uniqueSet(bundle.unique[uf], row[uf], id);
+            }
+            for (var ix2 = 0; ix2 < schema.indexes.length; ix2++) {
+              var f = schema.indexes[ix2];
+              Idx.invertedAdd(bundle.inverted[f], row[f], id);
+            }
+            for (var rg2 = 0; rg2 < schema.rangeIndexes.length; rg2++) {
+              var rf = schema.rangeIndexes[rg2];
+              Idx.rangeInsert(bundle.range[rf], row[rf], id);
+            }
+          }
+        }
+
+        // Trash unused trailing shards
+        for (var s2 = 0; s2 < shardNos.length; s2++) {
+          var oldNo = Number(shardNos[s2]);
+          if (oldNo > newShardCount) {
+            Storage.trashFile(meta.shards[String(oldNo)]);
+            delete meta.shards[String(oldNo)];
+            delete meta.shardVersions[String(oldNo)];
+          }
+        }
+
+        meta.activeShard = newShardCount;
+        meta.tombstones = 0;
+        meta.rowCount = allRows.length;
+        meta.version = (meta.version || 0) + 1;
+        saveBundle_(meta, bundle);
+        saveMeta_(meta);
+
+        return { rowCount: allRows.length, tombstones: 0, shards: newShardCount };
+      });
+    }
+
+    function healthCheck() {
+      var info = getTableInfo_();
+      var meta = loadMeta_(true);
+      var pk = loadIndex_(meta, 'pk', '_idx_pk.json', {}, true);
+      var pkCount = Object.keys(pk).length;
+      var ok = pkCount === meta.rowCount;
+      return {
+        ok: ok,
+        table: tableName,
+        driver: Storage.getDriverName(),
+        rowCount: meta.rowCount,
+        indexedCount: pkCount,
+        tombstones: meta.tombstones || 0,
+        shards: Object.keys(meta.shards).length,
+        version: meta.version,
+        schema: getSchema_(info)
+      };
+    }
+
+    return {
+      name: tableName,
+      insert: insert,
+      insertMany: insertMany,
+      upsert: upsert,
+      findById: findById,
+      findUnique: findUnique,
+      findOne: findOne,
+      where: where,
+      count: count,
+      update: update,
+      delete: remove,
+      rebuildIndex: rebuildIndex,
+      compact: compact,
+      healthCheck: healthCheck
+    };
+  };
+
+  // ===== SheetBridge.gs =====
+  /**
+   * DriveDB - SheetBridge
+   * Import/Export between Google Sheets and DriveDB tables.
+   */
+  var DriveDBInternal_ = DriveDBInternal_ || {};
+
+  DriveDBInternal_.SheetBridge = (function () {
+    function importFromSheet(table, spreadsheetId, sheetName, options) {
+      var ss = SpreadsheetApp.openById(spreadsheetId);
+      var sheet = sheetName ? ss.getSheetByName(sheetName) : ss.getSheets()[0];
+      if (!sheet) {
+        throw DriveDBInternal_.makeError(
+          DriveDBInternal_.ERROR_CODES.NOT_FOUND,
+          'Sheet "' + sheetName + '" not found'
+        );
+      }
+      var values = sheet.getDataRange().getValues();
+      if (values.length < 2) return { imported: 0 };
+
+      var headers = values[0].map(function (h) {
+        return String(h).trim();
+      });
+      var batchSize = (options && options.batchSize) || 500;
+      var total = 0;
+      var batch = [];
+
+      for (var r = 1; r < values.length; r++) {
+        var row = values[r];
+        var obj = {};
+        var hasData = false;
+        for (var c = 0; c < headers.length; c++) {
+          var key = headers[c];
+          if (!key) continue;
+          var val = row[c];
+          if (val !== '' && val !== null && val !== undefined) hasData = true;
+          obj[key] = val instanceof Date ? val.toISOString() : val;
+        }
+        if (!hasData) continue;
+        batch.push(obj);
+        if (batch.length >= batchSize) {
+          table.insertMany(batch);
+          total += batch.length;
+          batch = [];
+        }
+      }
+      if (batch.length > 0) {
+        table.insertMany(batch);
+        total += batch.length;
+      }
+      return { imported: total };
+    }
+
+    function exportToSheet(table, spreadsheetId, sheetName, filter, options) {
+      var ss = SpreadsheetApp.openById(spreadsheetId);
+      var targetName = sheetName || table.name;
+      var sheet = ss.getSheetByName(targetName);
+      if (!sheet) {
+        sheet = ss.insertSheet(targetName);
+      } else {
+        sheet.clearContents();
+      }
+
+      var rows = table.where(filter || {}, options || {});
+      if (rows.length === 0) return { exported: 0 };
+
+      var headerSet = {};
+      var headers = [];
+      for (var i = 0; i < rows.length; i++) {
+        var keys = Object.keys(rows[i]);
+        for (var k = 0; k < keys.length; k++) {
+          if (!headerSet[keys[k]]) {
+            headerSet[keys[k]] = true;
+            headers.push(keys[k]);
+          }
+        }
+      }
+
+      var matrix = [headers];
+      for (var r = 0; r < rows.length; r++) {
+        var line = [];
+        for (var c = 0; c < headers.length; c++) {
+          var v = rows[r][headers[c]];
+          if (v === undefined || v === null) line.push('');
+          else if (typeof v === 'object') line.push(JSON.stringify(v));
+          else line.push(v);
+        }
+        matrix.push(line);
+      }
+
+      sheet.getRange(1, 1, matrix.length, headers.length).setValues(matrix);
+      return { exported: rows.length, columns: headers.length };
+    }
+
+    return {
+      importFromSheet: importFromSheet,
+      exportToSheet: exportToSheet
+    };
+  })();
+
+  // ===== DriveDB.gs =====
+  /**
+   * DriveDB - Public API (Factory Style for GAS Library + Single-File Drop-in)
+   *
+   * Usage (Library or Single-File):
+   *   const db = DriveDB.connect();              // auto-creates & remembers folder
+   *   const db = DriveDB.create('SchoolDB');     // creates new DB folder
+   *   const db = DriveDB.openById(FOLDER_ID);    // connects to existing DB folder
+   */
+
+  DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
+    var Storage = DriveDBInternal_.Storage;
+    var opts = options || {};
+    var manifestFileId = null;
+    var manifestCache = null;
+
+    function ensureManifest_() {
+      if (manifestCache) return manifestCache;
+      var existing = Storage.findFileByName(DriveDBInternal_.MANIFEST_FILE, rootFolderId);
+      if (existing) {
+        manifestFileId = existing.id;
+        manifestCache = Storage.readJsonFile(existing.id);
+        return manifestCache;
+      }
+      var tablesFolder = Storage.findFolderByName(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
+      if (!tablesFolder) {
+        tablesFolder = Storage.createFolder(DriveDBInternal_.TABLES_FOLDER, rootFolderId);
+      }
+      var manifest = {
+        engineVersion: DriveDBInternal_.ENGINE_VERSION,
+        dbId: DriveDBInternal_.uuid().slice(0, 8),
+        rootFolderId: rootFolderId,
+        tablesFolderId: tablesFolder.id,
+        createdAt: DriveDBInternal_.nowIso(),
+        updatedAt: DriveDBInternal_.nowIso(),
+        tables: {}
+      };
+      var created = Storage.createJsonFile(DriveDBInternal_.MANIFEST_FILE, rootFolderId, manifest);
+      manifestFileId = created.id;
+      manifestCache = manifest;
+      return manifestCache;
+    }
+
+    function saveManifest_() {
+      manifestCache.updatedAt = DriveDBInternal_.nowIso();
+      Storage.writeJsonFile(manifestFileId, manifestCache);
+    }
+
+    var initialManifest = ensureManifest_();
+    var cache = DriveDBInternal_.createCache(initialManifest.dbId, opts.cache !== false);
+    var tableInstances = {};
+
+    var context = {
+      rootFolderId: rootFolderId,
+      options: opts,
+      cache: cache,
+      getManifest: function () {
+        return ensureManifest_();
+      },
+      defineTable: function (name, schema) {
+        var manifest = ensureManifest_();
+        if (manifest.tables[name]) {
+          // Schema evolution: merge new indexes/fields without losing existing data
+          var current = manifest.tables[name].schema || {};
+          var merged = DriveDBInternal_.clone(current);
+          var next = schema || {};
+          if (next.primaryKey) merged.primaryKey = next.primaryKey;
+          if (next.autoId) merged.autoId = next.autoId;
+          if (next.shardSize) merged.shardSize = next.shardSize;
+          if (next.timestamps !== undefined) merged.timestamps = next.timestamps;
+          if (next.defaults) merged.defaults = next.defaults;
+          if (next.required) merged.required = next.required;
+          var needsRebuild = false;
+
+          ['unique', 'indexes', 'rangeIndexes'].forEach(function (k) {
+            if (next[k]) {
+              var existingList = merged[k] || [];
+              next[k].forEach(function (field) {
+                if (existingList.indexOf(field) === -1) {
+                  existingList.push(field);
+                  needsRebuild = true;
+                }
+              });
+              merged[k] = existingList;
+            }
+          });
+
+          manifest.tables[name].schema = merged;
+          manifest.tables[name].schemaVersion = (manifest.tables[name].schemaVersion || 1) + (needsRebuild ? 1 : 0);
+          saveManifest_();
+          if (needsRebuild) {
+            var t = DriveDBInternal_.createTable(context, name);
+            t.rebuildIndex();
+          }
+          return dbHandle.table(name);
+        }
+
+        var tableFolder = Storage.createFolder(name, manifest.tablesFolderId);
+        var meta = {
+          table: name,
+          schemaVersion: 1,
+          version: 1,
+          activeShard: 1,
+          rowCount: 0,
+          tombstones: 0,
+          nextSeqId: 0,
+          shards: {},
+          shardVersions: {},
+          indexFiles: {},
+          createdAt: DriveDBInternal_.nowIso(),
+          updatedAt: DriveDBInternal_.nowIso()
+        };
+        var metaFile = Storage.createJsonFile('_meta.json', tableFolder.id, meta);
+        var bundleFile = Storage.createJsonFile('_idx_bundle.json', tableFolder.id, {
+          pk: {},
+          unique: {},
+          inverted: {},
+          range: {}
+        });
+        meta.indexFiles.bundle = bundleFile.id;
+        meta.indexVersions = { bundle: 1 };
+        Storage.writeJsonFile(metaFile.id, meta);
+
+        manifest.tables[name] = {
+          folderId: tableFolder.id,
+          metaFileId: metaFile.id,
+          schemaVersion: 1,
+          schema: DriveDBInternal_.clone(schema || {})
+        };
+        saveManifest_();
+        return dbHandle.table(name);
+      }
+    };
+
+    var dbHandle = {
+      id: initialManifest.dbId,
+      folderId: rootFolderId,
+      driver: Storage.getDriverName(),
+      defineTable: function (name, schema) {
+        return context.defineTable(name, schema);
+      },
+      table: function (name) {
+        if (!tableInstances[name]) {
+          tableInstances[name] = DriveDBInternal_.createTable(context, name);
+        }
+        return tableInstances[name];
+      },
+      listTables: function () {
+        return Object.keys(ensureManifest_().tables);
+      },
+      importFromSheet: function (tableName, spreadsheetId, sheetName, options) {
+        return DriveDBInternal_.SheetBridge.importFromSheet(
+          dbHandle.table(tableName),
+          spreadsheetId,
+          sheetName,
+          options
+        );
+      },
+      exportToSheet: function (tableName, spreadsheetId, sheetName, filter, options) {
+        return DriveDBInternal_.SheetBridge.exportToSheet(
+          dbHandle.table(tableName),
+          spreadsheetId,
+          sheetName,
+          filter,
+          options
+        );
+      },
+      clearCache: function () {
+        cache.clearRam();
+      },
+      info: function () {
+        var m = ensureManifest_();
+        return {
+          engineVersion: m.engineVersion,
+          dbId: m.dbId,
+          folderId: m.rootFolderId,
+          driver: Storage.getDriverName(),
+          tables: Object.keys(m.tables),
+          createdAt: m.createdAt,
+          updatedAt: m.updatedAt
+        };
+      }
+    };
+
+    return dbHandle;
+  };
+
+  /**
+   * Create a new DriveDB database folder in Google Drive.
+   * @param {string} name Database folder name
+   * @param {string=} parentFolderId Optional parent Google Drive folder ID
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @returns {Object} DriveDB instance
+   */
+  function create(name, parentFolderId, options) {
+    var dbName = name || DriveDBInternal_.DEFAULT_DB_NAME;
+    var folder = DriveDBInternal_.Storage.createFolder(dbName, parentFolderId);
+    return DriveDBInternal_.buildDbHandle_(folder.id, options);
+  }
+
+  /**
+   * Extract a Google Drive folder ID from a Drive folder URL.
+   * Supports:
+   *   - https://drive.google.com/drive/folders/<ID>
+   *   - https://drive.google.com/drive/u/0/folders/<ID>?usp=sharing
+   *   - https://drive.google.com/open?id=<ID>
+   * @param {string} input
+   * @returns {string|null}
+   */
+  DriveDBInternal_.extractFolderId_ = function (input) {
+    if (typeof input !== 'string') return null;
+    var str = input.trim();
+    if (!/^https?:\/\//i.test(str)) return null;
+    var m = str.match(/\/folders\/([A-Za-z0-9_-]+)/);
+    if (m && m[1]) return m[1];
+    m = str.match(/[?&]id=([A-Za-z0-9_-]+)/);
+    if (m && m[1]) return m[1];
+    return null;
+  };
+
+  /**
+   * Heuristic check for whether a string looks like a raw Google Drive folder ID.
+   * @param {string} input
+   * @returns {boolean}
+   */
+  DriveDBInternal_.looksLikeFolderId_ = function (input) {
+    if (typeof input !== 'string') return false;
+    var str = input.trim();
+    return /^[A-Za-z0-9_-]{25,}$/.test(str);
+  };
+
+  /**
+   * Open an existing DriveDB database by its root Google Drive folder ID or folder URL.
+   * Auto-initializes manifest.json if the folder is empty.
+   * @param {string} folderIdOrUrl Root Google Drive folder ID or full folder URL
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @returns {Object} DriveDB instance
+   */
+  function openById(folderIdOrUrl, options) {
+    if (!folderIdOrUrl) {
+      throw DriveDBInternal_.makeError(
+        DriveDBInternal_.ERROR_CODES.INVALID_ARGUMENT,
+        'folderId is required for openById()'
+      );
+    }
+    var raw = String(folderIdOrUrl).trim();
+    var resolvedId = DriveDBInternal_.extractFolderId_(raw) || raw;
+    return DriveDBInternal_.buildDbHandle_(resolvedId, options);
+  }
+
+  /**
+   * Find or create a DriveDB folder by name (optionally inside a parent folder)
+   * and remember its folder ID in Script Properties.
+   * @param {string} name Database folder name
+   * @param {string=} parentFolderId Optional parent Google Drive folder ID or URL
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @returns {Object} DriveDB instance
+   */
+  function connectByName(name, parentFolderId, options) {
+    var dbName = String(name || DriveDBInternal_.DEFAULT_DB_NAME).trim();
+    var parentId = parentFolderId
+      ? DriveDBInternal_.extractFolderId_(String(parentFolderId).trim()) || String(parentFolderId).trim()
+      : null;
+    var propKey =
+      dbName === DriveDBInternal_.DEFAULT_DB_NAME && !parentId
+        ? DriveDBInternal_.DEFAULT_PROP_KEY
+        : DriveDBInternal_.DEFAULT_PROP_KEY + ':' + (parentId || 'root') + ':' + dbName;
+
+    var props =
+      typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties
+        ? PropertiesService.getScriptProperties()
+        : null;
+
+    if (props) {
+      var savedId = props.getProperty(propKey);
+      if (savedId) {
+        return openById(savedId, options);
+      }
+    }
+
+    var existing = DriveDBInternal_.Storage.findFolderByName(dbName, parentId);
+    var db = existing
+      ? openById(existing.id, options)
+      : create(dbName, parentId, options);
+
+    if (props) {
+      props.setProperty(propKey, db.folderId);
+    }
+    return db;
+  }
+
+  /**
+   * Connect to a DriveDB folder placed right next to the currently bound Google Sheet.
+   * @param {string=} name Optional DB folder name (defaults to "<Sheet Name> - DB")
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000 })
+   * @returns {Object} DriveDB instance
+   */
+  function connectBesideSheet(name, options) {
+    if (typeof SpreadsheetApp === 'undefined' || !SpreadsheetApp.getActiveSpreadsheet) {
+      throw DriveDBInternal_.makeError(
+        DriveDBInternal_.ERROR_CODES.STORAGE_ERROR,
+        'SpreadsheetApp is not available for connectBesideSheet()'
+      );
+    }
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (!ss) {
+      throw DriveDBInternal_.makeError(
+        DriveDBInternal_.ERROR_CODES.NOT_FOUND,
+        'No active spreadsheet found. connectBesideSheet() must be run from a Sheet-bound script.'
+      );
+    }
+    var parentId = DriveDBInternal_.Storage.getFileParentId(ss.getId());
+    var dbName = name ? String(name).trim() : ss.getName() + ' - DB';
+    return connectByName(dbName, parentId, options);
+  }
+
+  /**
+   * Smart Zero-Config connect:
+   *   - connect()                 -> finds/creates default "DriveDB" folder & remembers it
+   *   - connect(folderUrl)        -> extracts folder ID from Drive URL & opens it
+   *   - connect(folderId)         -> opens existing folder ID directly (25+ chars)
+   *   - connect('SchoolDB')       -> finds/creates folder named "SchoolDB" & remembers it
+   * @param {string=} target Optional folder ID, Drive folder URL, or DB folder name
+   * @param {Object=} options Optional settings ({ cache: true, lockTimeoutMs: 15000, byName: false })
+   * @returns {Object} DriveDB instance
+   */
+  function connect(target, options) {
+    if (!target) {
+      return connectByName(DriveDBInternal_.DEFAULT_DB_NAME, null, options);
+    }
+    var str = String(target).trim();
+    if (options && options.byName === true) {
+      return connectByName(str, options.parentFolderId || null, options);
+    }
+    var urlId = DriveDBInternal_.extractFolderId_(str);
+    if (urlId) {
+      return openById(urlId, options);
+    }
+    if (DriveDBInternal_.looksLikeFolderId_(str)) {
+      return openById(str, options);
+    }
+    return connectByName(str, options && options.parentFolderId ? options.parentFolderId : null, options);
+  }
+
+  /**
+   * Get DriveDB engine version.
+   * @returns {string}
+   */
+  function version() {
+    return DriveDBInternal_.ENGINE_VERSION;
+  }
+
+  /**
+   * Get standard DriveDB error codes.
+   * @returns {Object}
+   */
+  function getErrorCodes() {
+    return DriveDBInternal_.clone(DriveDBInternal_.ERROR_CODES);
+  }
+
+  return {
+    create: create,
+    openById: openById,
+    connect: connect,
+    connectByName: connectByName,
+    connectBesideSheet: connectBesideSheet,
+    version: version,
+    getErrorCodes: getErrorCodes,
+    ERROR_CODES: DriveDBInternal_.clone(DriveDBInternal_.ERROR_CODES)
+  };
+})();

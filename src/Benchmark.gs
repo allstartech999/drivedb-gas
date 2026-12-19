@@ -1,0 +1,211 @@
+/**
+ * DriveDB - Performance Benchmark Suite (run inside Google Apps Script editor)
+ * Public benchmark entry points (without trailing underscore so they appear
+ * in the GAS editor Run/Debug dropdown). Internal helpers end with `_`.
+ *
+ * Recommended run order:
+ *   1. benchWrite()        -> Write / L1 Read / Update / Delete / Compact / Rebuild
+ *   2. benchReadL2()       -> Separate execution to measure L2 CacheService hit vs L1 RAM
+ *   3. benchSingleInsert() -> (Optional) Compare single insert() overhead vs insertMany()
+ *   4. benchCleanup()      -> Trash benchmark folder & clear property
+ */
+var DRIVEDB_BENCH_PROP_KEY_ = 'DRIVEDB_BENCH_FOLDER_ID';
+
+function benchTime_(label, fn) {
+  var t0 = Date.now();
+  var result = fn();
+  var ms = Date.now() - t0;
+  Logger.log('[BENCH] ' + label + ': ' + ms + ' ms');
+  return { ms: ms, result: result };
+}
+
+function benchBuildRows_(count, prefix) {
+  var rows = [];
+  for (var i = 1; i <= count; i++) {
+    var num = String(i);
+    while (num.length < 5) num = '0' + num;
+    rows.push({
+      code: prefix + num,
+      name: 'นักเรียน ' + i,
+      grade: 'M' + ((i % 6) + 1),
+      room: String((i % 10) + 1),
+      score: Math.floor(Math.random() * 101),
+      status: i % 5 === 0 ? 'inactive' : 'active'
+    });
+  }
+  return rows;
+}
+
+function benchWrite(rowCount) {
+  var N = rowCount || 1000;
+  var db = create('DriveDB_Bench_' + Date.now());
+  var info = db.info();
+  PropertiesService.getScriptProperties().setProperty(DRIVEDB_BENCH_PROP_KEY_, info.folderId);
+
+  Logger.log('=== DriveDB Write & L1 Benchmark ===');
+  Logger.log('Engine: v' + info.engineVersion + ' | Driver: ' + info.driver + ' | Rows: ' + N);
+  Logger.log('Folder ID: ' + info.folderId);
+
+  db.defineTable('students', {
+    primaryKey: 'id',
+    autoId: 'seq',
+    unique: ['code'],
+    indexes: ['grade', 'room', 'status'],
+    rangeIndexes: ['score'],
+    shardSize: 1500,
+    required: ['name']
+  });
+
+  var table = db.table('students');
+  var rows = benchBuildRows_(N, 'S');
+  var midId = String(Math.floor(N / 2));
+  var midCode = rows[Math.floor(N / 2) - 1].code;
+
+  var summary = {
+    driver: info.driver,
+    rows: N,
+    timingsMs: {}
+  };
+
+  summary.timingsMs.insertMany = benchTime_('insertMany(' + N + ')', function () {
+    return table.insertMany(rows);
+  }).ms;
+
+  summary.timingsMs.findByIdL1 = benchTime_('findById(' + midId + ') [L1 warm]', function () {
+    return table.findById(midId);
+  }).ms;
+
+  summary.timingsMs.findUniqueL1 = benchTime_('findUnique(code=' + midCode + ') [L1 warm]', function () {
+    return table.findUnique('code', midCode);
+  }).ms;
+
+  summary.timingsMs.whereIndexL1 = benchTime_('where(grade=M1, status=active) [L1 warm]', function () {
+    return table.where({ grade: 'M1', status: 'active' });
+  }).ms;
+
+  summary.timingsMs.whereRangeL1 = benchTime_('where(score>=80, order desc, limit 20) [L1 warm]', function () {
+    return table.where({ score: { gte: 80 } }, { orderBy: 'score', order: 'desc', limit: 20 });
+  }).ms;
+
+  summary.timingsMs.update1 = benchTime_('update(1 row)', function () {
+    return table.update(midId, { score: 99 });
+  }).ms;
+
+  summary.timingsMs.delete1 = benchTime_('delete(1 row)', function () {
+    return table.delete(String(N));
+  }).ms;
+
+  summary.timingsMs.compact = benchTime_('compact()', function () {
+    return table.compact();
+  }).ms;
+
+  summary.timingsMs.rebuildIndex = benchTime_('rebuildIndex()', function () {
+    return table.rebuildIndex();
+  }).ms;
+
+  var health = benchTime_('healthCheck()', function () {
+    return table.healthCheck();
+  });
+  summary.timingsMs.healthCheck = health.ms;
+  summary.healthOk = health.result && health.result.ok;
+
+  Logger.log('=== Summary ===\n' + JSON.stringify(summary, null, 2));
+  return summary;
+}
+
+function benchReadL2() {
+  var folderId = PropertiesService.getScriptProperties().getProperty(DRIVEDB_BENCH_PROP_KEY_);
+  if (!folderId) {
+    throw new Error('No benchmark DB found. Run benchWrite() first.');
+  }
+
+  var db = openById(folderId);
+  var info = db.info();
+  var table = db.table('students');
+
+  Logger.log('=== DriveDB L2 CacheService Read Benchmark ===');
+  Logger.log('Driver: ' + info.driver + ' | Folder ID: ' + info.folderId);
+
+  var r1 = benchTime_('findById("1") [New exec -> L2/Cold]', function () {
+    return table.findById('1');
+  });
+  var r2 = benchTime_('findById("1") [Same exec -> L1 warm]', function () {
+    return table.findById('1');
+  });
+  var r3 = benchTime_('where(score>=80, limit 20) [New exec -> L2/Cold]', function () {
+    return table.where({ score: { gte: 80 } }, { orderBy: 'score', order: 'desc', limit: 20 });
+  });
+  var r4 = benchTime_('where(score>=80, limit 20) [Same exec -> L1 warm]', function () {
+    return table.where({ score: { gte: 80 } }, { orderBy: 'score', order: 'desc', limit: 20 });
+  });
+
+  var summary = {
+    driver: info.driver,
+    findByIdL2Ms: r1.ms,
+    findByIdL1Ms: r2.ms,
+    whereRangeL2Ms: r3.ms,
+    whereRangeL1Ms: r4.ms,
+    foundId1: !!r1.result,
+    rangeCount: r3.result.length
+  };
+  Logger.log('=== Summary ===\n' + JSON.stringify(summary, null, 2));
+  return summary;
+}
+
+function benchSingleInsert(count) {
+  var N = count || 25;
+  var db = create('DriveDB_BenchSingle_' + Date.now());
+  var info = db.info();
+
+  Logger.log('=== DriveDB Single insert() Benchmark ===');
+  Logger.log('Driver: ' + info.driver + ' | Count: ' + N + ' | Folder ID: ' + info.folderId);
+
+  db.defineTable('single_test', {
+    primaryKey: 'id',
+    autoId: 'seq',
+    unique: ['code'],
+    indexes: ['grade', 'status'],
+    rangeIndexes: ['score'],
+    required: ['name']
+  });
+
+  var table = db.table('single_test');
+  var rows = benchBuildRows_(N, 'X');
+  var total = benchTime_('insert() x ' + N + ' (one-by-one)', function () {
+    for (var i = 0; i < rows.length; i++) {
+      table.insert(rows[i]);
+    }
+  }).ms;
+
+  var avg = Math.round(total / N);
+  Logger.log('[BENCH] Average per insert(): ' + avg + ' ms');
+
+  // Auto-trash temp single-insert DB
+  try {
+    DriveDBInternal_.Storage.trashFile(info.folderId);
+    Logger.log('Cleaned up temp folder: ' + info.folderId);
+  } catch (e) {
+    Logger.log('Manual cleanup needed for folder: ' + info.folderId + ' (' + e.message + ')');
+  }
+
+  return { driver: info.driver, count: N, totalMs: total, avgMs: avg };
+}
+
+function benchCleanup() {
+  var props = PropertiesService.getScriptProperties();
+  var folderId = props.getProperty(DRIVEDB_BENCH_PROP_KEY_);
+  if (!folderId) {
+    Logger.log('No benchmark folder ID stored.');
+    return { cleaned: false };
+  }
+
+  try {
+    DriveDBInternal_.Storage.trashFile(folderId);
+    props.deleteProperty(DRIVEDB_BENCH_PROP_KEY_);
+    Logger.log('Trashed benchmark folder: ' + folderId);
+    return { cleaned: true, folderId: folderId };
+  } catch (e) {
+    Logger.log('Failed to trash folder ' + folderId + ': ' + e.message);
+    return { cleaned: false, folderId: folderId, error: e.message };
+  }
+}
