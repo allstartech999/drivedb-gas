@@ -1335,3 +1335,95 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
 
   console.log('PASS [Round 3: partial retry 429/5xx, gzip L2 cache, 2PC commit ordering, locking option] - passed!');
 }
+
+// Round 4: _s:2 viewer decoding, null/undefined range filter guard, atomic upsert/upsertMany, count(filter)
+{
+  const { sandbox } = createMockEnv({ enableDriveV3: true, enableParallelFetch: false });
+  let lockHeld = false;
+  let lockAcquires = 0;
+  sandbox.LockService = {
+    getScriptLock: () => ({
+      tryLock: () => {
+        if (lockHeld) return false;
+        lockHeld = true;
+        lockAcquires++;
+        return true;
+      },
+      releaseLock: () => {
+        lockHeld = false;
+      }
+    })
+  };
+  vm.runInContext(bundleCode, sandbox);
+
+  const db = sandbox.DriveDB.create('AuditFixDB');
+  const tbl = db.defineTable('scores', {
+    primaryKey: 'id',
+    indexes: ['group'],
+    rangeIndexes: ['score']
+  });
+
+  // 1) Atomic upsert / upsertMany under a non-reentrant lock (must acquire lock exactly once per call)
+  lockAcquires = 0;
+  const u1 = tbl.upsert({ id: '1', group: 'A', score: 80 });
+  assert.equal(u1.score, 80);
+  assert.equal(lockAcquires, 1, 'upsert insert must acquire lock once');
+
+  lockAcquires = 0;
+  const u2 = tbl.upsert({ id: '1', group: 'A', score: 90 });
+  assert.equal(u2.score, 90);
+  assert.equal(lockAcquires, 1, 'upsert update must acquire lock once');
+
+  lockAcquires = 0;
+  const um = tbl.upsertMany([
+    { id: '1', group: 'A', score: 95 },
+    { id: '2', group: 'A', score: 40 },
+    { id: '3', group: 'B' }, // score is undefined
+    { id: '4', group: 'B', score: null } // score is explicit null
+  ]);
+  assert.equal(um.updated.length, 1);
+  assert.equal(um.inserted.length, 3);
+  assert.equal(lockAcquires, 1, 'upsertMany must acquire lock once');
+
+  // 2) null/undefined must NOT match lt/lte/gt/gte filters (e.g. null < 50 in JS is true)
+  const lt50 = tbl.where({ group: 'B', score: { lt: 50 } });
+  assert.equal(lt50.length, 0, 'undefined/null score must not match lt: 50');
+  const lte0 = tbl.where({ score: { lte: 0 } });
+  assert.equal(lte0.length, 0, 'undefined/null score must not match lte: 0');
+  const lt50All = tbl.where({ score: { lt: 50 } });
+  assert.equal(lt50All.length, 1);
+  assert.equal(lt50All[0].id, '2');
+
+  // 3) count(filter) accuracy
+  assert.equal(tbl.count({ group: 'A' }), 2);
+  assert.equal(tbl.count({ group: 'B' }), 2);
+  assert.equal(tbl.count({ group: 'MISSING' }), 0);
+
+  // 4) viewer/DriveDBViewer.gs decodes _s:2 tuple shards cleanly
+  const viewerGsCode = fs.readFileSync(path.join(__dirname, '..', 'viewer', 'DriveDBViewer.gs'), 'utf8');
+  const viewerSandbox = {};
+  vm.createContext(viewerSandbox);
+  vm.runInContext(viewerGsCode, viewerSandbox);
+  const tupleSample = {
+    _s: 2,
+    _h: [['id', 'name'], ['id', 'name', 'score']],
+    rows: [
+      [0, '10', 'NoScore'],
+      [1, '11', 'WithNull', null],
+      [1, '12', 'WithNum', 88]
+    ]
+  };
+  const decodedViewer = viewerSandbox.drivedbViewerUnwrapShard_(tupleSample);
+  assert.equal(decodedViewer.length, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(decodedViewer[0])), { id: '10', name: 'NoScore' });
+  assert.equal('score' in decodedViewer[0], false);
+  assert.equal(decodedViewer[1].score, null);
+  assert.equal('score' in decodedViewer[1], true);
+  assert.equal(decodedViewer[2].score, 88);
+
+  // 5) docs/viewer.html also decodes _s:2 tuple shards cleanly
+  const docsViewerHtml = fs.readFileSync(path.join(__dirname, '..', 'docs', 'viewer.html'), 'utf8');
+  assert.ok(docsViewerHtml.includes('raw._s === 2 && Array.isArray(raw._h)'), 'docs/viewer.html must decode _s:2 tuple shards');
+
+  console.log('PASS [Round 4: _s:2 viewer decoding, null range guard, atomic upsert, count(filter)] - passed!');
+}

@@ -74,7 +74,7 @@ function drivedbViewerLoadFolder(rawFolderInput) {
       var shardFileId = meta.shards[shardKeys[s]];
       var rawText = DriveApp.getFileById(shardFileId).getBlob().getDataAsString();
       var parsed = JSON.parse(rawText);
-      var rows = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.rows) ? parsed.rows : [];
+      var rows = drivedbViewerUnwrapShard_(parsed);
       for (var r = 0; r < rows.length; r++) {
         if (rows[r] && typeof rows[r] === 'object') {
           allRows.push(rows[r]);
@@ -101,6 +101,31 @@ function drivedbViewerLoadFolder(rawFolderInput) {
     },
     tables: tables
   };
+}
+
+function drivedbViewerUnwrapShard_(raw) {
+  if (Array.isArray(raw)) return raw;
+  if (!raw || !Array.isArray(raw.rows)) return [];
+  if (raw._s === 2 && Array.isArray(raw._h)) {
+    var headers = raw._h;
+    var src = raw.rows;
+    var out = new Array(src.length);
+    for (var i = 0; i < src.length; i++) {
+      var tuple = src[i];
+      if (!Array.isArray(tuple)) {
+        out[i] = tuple;
+        continue;
+      }
+      var h = headers[tuple[0]] || [];
+      var obj = {};
+      for (var j = 0; j < h.length; j++) {
+        obj[h[j]] = tuple[j + 1];
+      }
+      out[i] = obj;
+    }
+    return out;
+  }
+  return raw.rows;
 }
 
 function drivedbViewerExtractFolderId_(raw) {

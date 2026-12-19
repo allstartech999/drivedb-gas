@@ -694,7 +694,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     return findOne(filter, options);
   }
 
-  function where(filter, options) {
+  function whereRaw_(filter, options) {
     var info = getTableInfo_();
     var schema = getSchema_(info);
     prefetchHotL2_();
@@ -789,14 +789,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     }
 
     if (pushedDownRange) {
-      // Already filtered & sliced to exact offset/limit in range index; sort only the small slice
-      return applySortSlice_(rows, {
-        orderBy: options.orderBy,
-        order: options.order,
-        select: options.select,
-        offset: 0,
-        limit: options.limit
-      });
+      return { rows: rows, pushedDownRange: true };
     }
 
     var canEarlyExit = !(options && options.orderBy) && options && options.limit !== undefined;
@@ -809,7 +802,23 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
         if (matched.length >= targetLen) break;
       }
     }
-    return applySortSlice_(matched, options);
+    return { rows: matched, pushedDownRange: false };
+  }
+
+  function where(filter, options) {
+    var res = whereRaw_(filter, options);
+    if (Array.isArray(res)) return res;
+    if (res.pushedDownRange) {
+      // Already filtered & sliced to exact offset/limit in range index; sort only the small slice
+      return applySortSlice_(res.rows, {
+        orderBy: options.orderBy,
+        order: options.order,
+        select: options.select,
+        offset: 0,
+        limit: options.limit
+      });
+    }
+    return applySortSlice_(res.rows, options);
   }
 
   function findOne(filter, options) {
@@ -823,7 +832,8 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
     if (!filter || Object.keys(filter).length === 0) {
       return loadMeta_(false, true).rowCount || 0;
     }
-    return where(filter).length;
+    var res = whereRaw_(filter, null);
+    return Array.isArray(res) ? res.length : res.rows.length;
   }
 
   function updateMany(items, options) {
@@ -953,13 +963,8 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   }
 
   function upsert(record) {
-    var info = getTableInfo_();
-    var schema = getSchema_(info);
-    var id = record && record[schema.primaryKey];
-    if (id !== undefined && id !== null && findById(id) !== null) {
-      return update(id, record);
-    }
-    return insert(record);
+    var res = upsertMany([record]);
+    return res.updated.length > 0 ? res.updated[0] : res.inserted[0];
   }
 
   function deleteMany(ids) {
@@ -1228,89 +1233,23 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
   function buffer() {
     var ops = [];
 
-    var tx = {
-      insert: function (record) {
-        ops.push({ type: 'insert', record: record });
-        return tx;
-      },
-      insertMany: function (records) {
-        if (!Array.isArray(records)) {
-          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.insertMany expects an array of records');
-        }
-        for (var i = 0; i < records.length; i++) {
-          ops.push({ type: 'insert', record: records[i] });
-        }
-        return tx;
-      },
-      update: function (id, patch, options) {
-        ops.push({
-          type: 'update',
-          id: id,
-          patch: patch || {},
-          expectedVersion: options && options.expectedVersion
-        });
-        return tx;
-      },
-      updateMany: function (items, options) {
-        if (!Array.isArray(items)) {
-          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.updateMany expects an array of { id, patch } objects');
-        }
-        for (var i = 0; i < items.length; i++) {
-          var entry = items[i];
-          ops.push({
-            type: 'update',
-            id: entry && entry.id,
-            patch: (entry && entry.patch) || {},
-            expectedVersion:
-              entry && entry.expectedVersion !== undefined
-                ? entry.expectedVersion
-                : options && options.expectedVersion
-          });
-        }
-        return tx;
-      },
-      delete: function (id) {
-        ops.push({ type: 'delete', id: id });
-        return tx;
-      },
-      deleteMany: function (ids) {
-        if (!Array.isArray(ids)) {
-          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.deleteMany expects an array of IDs');
-        }
-        for (var i = 0; i < ids.length; i++) {
-          ops.push({ type: 'delete', id: ids[i] });
-        }
-        return tx;
-      },
-      size: function () {
-        return ops.length;
-      },
-      clear: function () {
-        ops = [];
-        return tx;
-      },
-      commit: function () {
-        if (ops.length === 0) {
-          return { inserted: [], updated: [], deleted: 0, notFound: [], ops: 0 };
-        }
-        var snapshot = ops;
-        return withLock_(function () {
-          var info = getTableInfo_();
-          var schema = getSchema_(info);
-          var meta = loadMetaForWrite_();
-          var indexes = loadBundle_(meta, schema, false);
-          var loadedShards = {};
-          var dirtyShards = {};
-          var dirtyRangeFields = {};
-          var indexChanged = false;
-          var mutated = false;
-          var shardNo = meta.activeShard || 1;
-          var now = schema.timestamps ? DriveDBInternal_.nowIso() : null;
+    function commitInternal_(snapshot) {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var meta = loadMetaForWrite_();
+      var indexes = loadBundle_(meta, schema, false);
+      var loadedShards = {};
+      var dirtyShards = {};
+      var dirtyRangeFields = {};
+      var indexChanged = false;
+      var mutated = false;
+      var shardNo = meta.activeShard || 1;
+      var now = schema.timestamps ? DriveDBInternal_.nowIso() : null;
 
-          var inserted = [];
-          var updatedList = [];
-          var deleted = 0;
-          var notFound = [];
+      var inserted = [];
+      var updatedList = [];
+      var deleted = 0;
+      var notFound = [];
 
           function ensureShard_(sNo) {
             if (!loadedShards[sNo]) {
@@ -1510,7 +1449,83 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
             notFound: notFound,
             ops: snapshot.length
           };
+    }
+
+    var tx = {
+      insert: function (record) {
+        ops.push({ type: 'insert', record: record });
+        return tx;
+      },
+      insertMany: function (records) {
+        if (!Array.isArray(records)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.insertMany expects an array of records');
+        }
+        for (var i = 0; i < records.length; i++) {
+          ops.push({ type: 'insert', record: records[i] });
+        }
+        return tx;
+      },
+      update: function (id, patch, options) {
+        ops.push({
+          type: 'update',
+          id: id,
+          patch: patch || {},
+          expectedVersion: options && options.expectedVersion
         });
+        return tx;
+      },
+      updateMany: function (items, options) {
+        if (!Array.isArray(items)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.updateMany expects an array of { id, patch } objects');
+        }
+        for (var i = 0; i < items.length; i++) {
+          var entry = items[i];
+          ops.push({
+            type: 'update',
+            id: entry && entry.id,
+            patch: (entry && entry.patch) || {},
+            expectedVersion:
+              entry && entry.expectedVersion !== undefined
+                ? entry.expectedVersion
+                : options && options.expectedVersion
+          });
+        }
+        return tx;
+      },
+      delete: function (id) {
+        ops.push({ type: 'delete', id: id });
+        return tx;
+      },
+      deleteMany: function (ids) {
+        if (!Array.isArray(ids)) {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'tx.deleteMany expects an array of IDs');
+        }
+        for (var i = 0; i < ids.length; i++) {
+          ops.push({ type: 'delete', id: ids[i] });
+        }
+        return tx;
+      },
+      size: function () {
+        return ops.length;
+      },
+      clear: function () {
+        ops = [];
+        return tx;
+      },
+      commit: function () {
+        if (ops.length === 0) {
+          return { inserted: [], updated: [], deleted: 0, notFound: [], ops: 0 };
+        }
+        var snapshot = ops;
+        return withLock_(function () {
+          return commitInternal_(snapshot);
+        });
+      },
+      _commitUnlocked: function () {
+        if (ops.length === 0) {
+          return { inserted: [], updated: [], deleted: 0, notFound: [], ops: 0 };
+        }
+        return commitInternal_(ops);
       }
     };
 
@@ -1545,34 +1560,36 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany expects an array of objects');
     }
     if (records.length === 0) return { inserted: [], updated: [], count: 0 };
-    var info = getTableInfo_();
-    var schema = getSchema_(info);
-    var pk = schema.primaryKey;
-    var tx = buffer();
-    var meta = loadMeta_(false, true);
-    var indexes = loadAllIndexes_(meta, schema, true);
-    var seenInBatch = {};
-    for (var i = 0; i < records.length; i++) {
-      var rec = records[i];
-      if (!rec || typeof rec !== 'object') {
-        throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany item must be an object');
+    return withLock_(function () {
+      var info = getTableInfo_();
+      var schema = getSchema_(info);
+      var pk = schema.primaryKey;
+      var meta = loadMetaForWrite_();
+      var indexes = loadBundle_(meta, schema, false);
+      var tx = buffer();
+      var seenInBatch = {};
+      for (var i = 0; i < records.length; i++) {
+        var rec = records[i];
+        if (!rec || typeof rec !== 'object') {
+          throw DriveDBInternal_.makeError(ERR.INVALID_ARGUMENT, 'upsertMany item must be an object');
+        }
+        var rawId = rec[pk];
+        var hasId = rawId !== undefined && rawId !== null && String(rawId) !== '';
+        var idStr = hasId ? String(rawId) : null;
+        if (idStr !== null && (indexes.pk[idStr] || seenInBatch[idStr])) {
+          tx.update(idStr, rec);
+        } else {
+          tx.insert(rec);
+          if (idStr !== null) seenInBatch[idStr] = true;
+        }
       }
-      var rawId = rec[pk];
-      var hasId = rawId !== undefined && rawId !== null && String(rawId) !== '';
-      var idStr = hasId ? String(rawId) : null;
-      if (idStr !== null && (indexes.pk[idStr] || seenInBatch[idStr])) {
-        tx.update(idStr, rec);
-      } else {
-        tx.insert(rec);
-        if (idStr !== null) seenInBatch[idStr] = true;
-      }
-    }
-    var res = tx.commit();
-    return {
-      inserted: res.inserted,
-      updated: res.updated,
-      count: res.inserted.length + res.updated.length
-    };
+      var res = tx._commitUnlocked();
+      return {
+        inserted: res.inserted,
+        updated: res.updated,
+        count: res.inserted.length + res.updated.length
+      };
+    });
   }
 
   function updateWhere(filter, patch) {

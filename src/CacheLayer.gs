@@ -7,6 +7,7 @@ var DriveDBInternal_ = DriveDBInternal_ || {};
 
 DriveDBInternal_.createCache = function (dbId, enabled) {
   var ram = {};
+  var chunkCounts = {};
   var isEnabled = enabled !== false;
   var scriptCache = null;
 
@@ -122,6 +123,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         }
         joined += part;
       }
+      if (count > 0) chunkCounts[fullKey] = count;
       var parsed = decodeFromL2_(joined);
       ram[fullKey] = parsed;
       return parsed;
@@ -165,6 +167,14 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
           // Single-key fast path: avoids storing/reading separate :m metadata key
           var singleMap = {};
           singleMap[fullKey] = chunks[0];
+          if (chunkCounts[fullKey]) {
+            var staleKeys = [fullKey + ':m'];
+            for (var sc = 0; sc < chunkCounts[fullKey]; sc++) {
+              staleKeys.push(fullKey + ':' + sc);
+            }
+            cache.removeAll(staleKeys);
+            delete chunkCounts[fullKey];
+          }
           cache.putAll(singleMap, ttl);
         } else if (chunks.length <= 25) {
           // Skip CacheService if insanely large (> 25 chunks ~2 MB) to avoid quota waste
@@ -173,6 +183,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
           for (var i = 0; i < chunks.length; i++) {
             map[fullKey + ':' + i] = chunks[i];
           }
+          chunkCounts[fullKey] = chunks.length;
           // Remove any previous single-key entry so chunked data is never shadowed
           cache.removeAll([fullKey]);
           cache.putAll(map, ttl);

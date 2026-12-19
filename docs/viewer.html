@@ -1011,8 +1011,27 @@
 
       function unwrapShard(raw) {
         if (Array.isArray(raw)) return raw;
-        if (raw && Array.isArray(raw.rows)) return raw.rows;
-        return [];
+        if (!raw || !Array.isArray(raw.rows)) return [];
+        if (raw._s === 2 && Array.isArray(raw._h)) {
+          const headers = raw._h;
+          const src = raw.rows;
+          const out = new Array(src.length);
+          for (let i = 0; i < src.length; i++) {
+            const tuple = src[i];
+            if (!Array.isArray(tuple)) {
+              out[i] = tuple;
+              continue;
+            }
+            const h = headers[tuple[0]] || [];
+            const obj = {};
+            for (let j = 0; j < h.length; j++) {
+              obj[h[j]] = tuple[j + 1];
+            }
+            out[i] = obj;
+          }
+          return out;
+        }
+        return raw.rows;
       }
 
       function collectColumns(rows, schema) {

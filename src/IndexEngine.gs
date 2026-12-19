@@ -235,10 +235,19 @@ DriveDBInternal_.IndexEngine = (function () {
         if (expected.eq !== undefined && actual !== expected.eq) return false;
         if (expected.ne !== undefined && actual === expected.ne) return false;
         if (expected.in !== undefined && expected.in.indexOf(actual) === -1) return false;
-        if (expected.gt !== undefined && !(toComparable_(actual) > toComparable_(expected.gt))) return false;
-        if (expected.gte !== undefined && !(toComparable_(actual) >= toComparable_(expected.gte))) return false;
-        if (expected.lt !== undefined && !(toComparable_(actual) < toComparable_(expected.lt))) return false;
-        if (expected.lte !== undefined && !(toComparable_(actual) <= toComparable_(expected.lte))) return false;
+        if (
+          expected.gt !== undefined ||
+          expected.gte !== undefined ||
+          expected.lt !== undefined ||
+          expected.lte !== undefined
+        ) {
+          var cActual = toComparable_(actual);
+          if (cActual === null) return false;
+          if (expected.gt !== undefined && !(cActual > toComparable_(expected.gt))) return false;
+          if (expected.gte !== undefined && !(cActual >= toComparable_(expected.gte))) return false;
+          if (expected.lt !== undefined && !(cActual < toComparable_(expected.lt))) return false;
+          if (expected.lte !== undefined && !(cActual <= toComparable_(expected.lte))) return false;
+        }
         if (expected.contains !== undefined) {
           if (isNullish_(actual) || String(actual).toLowerCase().indexOf(String(expected.contains).toLowerCase()) === -1) {
             return false;
