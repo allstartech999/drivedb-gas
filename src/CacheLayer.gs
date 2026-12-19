@@ -176,11 +176,16 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     ram = {};
   }
 
+  function evictRam(key) {
+    delete ram[makeKey_(key)];
+  }
+
   return {
     get: get,
     getRef: getRef,
     set: set,
     remove: remove,
-    clearRam: clearRam
+    clearRam: clearRam,
+    evictRam: evictRam
   };
 };

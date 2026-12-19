@@ -746,12 +746,17 @@ var DriveDB = (function () {
       ram = {};
     }
 
+    function evictRam(key) {
+      delete ram[makeKey_(key)];
+    }
+
     return {
       get: get,
       getRef: getRef,
       set: set,
       remove: remove,
-      clearRam: clearRam
+      clearRam: clearRam,
+      evictRam: evictRam
     };
   };
 
@@ -1090,6 +1095,16 @@ var DriveDB = (function () {
       var meta = Storage.readJsonFile(info.metaFileId);
       cache.set(metaCacheKey_(), meta, undefined, undefined, !!readOnly);
       return meta;
+    }
+
+    /**
+     * Load table meta inside LockService for write paths:
+     * evicts stale L1 RAM so we always pick up the latest version written by another
+     * execution via L2 CacheService (~25ms), falling back to Drive GET only on L2 miss.
+     */
+    function loadMetaForWrite_() {
+      cache.evictRam(metaCacheKey_());
+      return loadMeta_(false, false);
     }
 
     function prepareMetaWrite_(meta) {
@@ -1463,7 +1478,7 @@ var DriveDB = (function () {
       return withLock_(function () {
         var info = getTableInfo_();
         var schema = getSchema_(info);
-        var meta = loadMeta_(true);
+        var meta = loadMetaForWrite_();
         var indexes = loadAllIndexes_(meta, schema, false);
 
         var shardNo = meta.activeShard || 1;
@@ -1721,7 +1736,7 @@ var DriveDB = (function () {
       return withLock_(function () {
         var info = getTableInfo_();
         var schema = getSchema_(info);
-        var meta = loadMeta_(true);
+        var meta = loadMetaForWrite_();
         var indexes = loadBundle_(meta, schema, false);
         var loadedShards = {};
         var dirtyShards = {};
@@ -1857,7 +1872,7 @@ var DriveDB = (function () {
       return withLock_(function () {
         var info = getTableInfo_();
         var schema = getSchema_(info);
-        var meta = loadMeta_(true);
+        var meta = loadMetaForWrite_();
         var indexes = loadAllIndexes_(meta, schema, false);
         var loadedShards = {};
         var dirtyShards = {};
@@ -2184,7 +2199,7 @@ var DriveDB = (function () {
           return withLock_(function () {
             var info = getTableInfo_();
             var schema = getSchema_(info);
-            var meta = loadMeta_(true);
+            var meta = loadMetaForWrite_();
             var indexes = loadBundle_(meta, schema, false);
             var loadedShards = {};
             var dirtyShards = {};
