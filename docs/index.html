@@ -1217,7 +1217,7 @@
             </svg>
           </div>
           <h3>Sheets Bridge &amp; Tools</h3>
-          <p>มาพร้อม <code>importFromSheet()</code>, <code>exportToSheet()</code>, <code>syncViewToSheet()</code>, Soft Delete, <code>compact()</code>, <code>rebuildIndex()</code> และ Schema Evolution</p>
+          <p>มาพร้อม <code>migrateFromSpreadsheet()</code> (<code>dryRun</code> + idempotent), <code>importFromSheet()</code>, <code>exportToSheet()</code>, <code>syncViewToSheet()</code>, Soft Delete, <code>compact()</code>, <code>rebuildIndex()</code> และ Schema Evolution</p>
         </div>
       </div>
     </section>
@@ -1455,7 +1455,7 @@
             <span class="setup-step-num">2</span>
             <div>
               <h3>วาง Script ID → Look up → Add</h3>
-              <p>วาง Script ID ด้านล่าง กด <strong>Look up</strong> เลือก Version <strong>9</strong> ตั้ง Identifier เป็น <strong>DriveDB</strong> แล้วกด <strong>Add</strong></p>
+              <p>วาง Script ID ด้านล่าง กด <strong>Look up</strong> เลือก Version <strong>10</strong> ตั้ง Identifier เป็น <strong>DriveDB</strong> แล้วกด <strong>Add</strong></p>
             </div>
           </div>
           <div class="setup-id-bar">
@@ -1709,7 +1709,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
       <div class="tab-panel" id="panel-lib">
         <div class="code-wrap">
           <div class="code-head">
-            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 9 · Identifier: DriveDB</span>
+            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 10 · Identifier: DriveDB</span>
             <button class="copy-btn" type="button" data-copy="code-lib">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -1720,7 +1720,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
           </div>
           <pre id="code-lib"><code><span class="tk-c">// 1. ในโปรเจกต์ GAS กด "+" ที่ Libraries แล้ววาง Script ID นี้:</span>
 <span class="tk-c">//    1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV</span>
-<span class="tk-c">//    เลือก Version: 9  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
+<span class="tk-c">//    เลือก Version: 10  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
 
 <span class="tk-c">// 2. เชื่อมต่อฐานข้อมูล (เลือกใช้แบบใดแบบหนึ่ง)</span>
 <span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Sheet-bound: วางข้างไฟล์ Sheet | Standalone: My Drive root</span>
@@ -1753,6 +1753,12 @@ tx.<span class="tk-f">commit</span>();</code></pre>
 <span class="tk-k">const</span> db = DriveDB.<span class="tk-f">connectBesideSheet</span>();
 
 <span class="tk-c">// นำเข้าข้อมูลจาก Google Sheet (แบ่ง batch 500 แถวอัตโนมัติ)</span>
+<span class="tk-c">// One-call migration จาก Google Spreadsheet ทั้งไฟล์ (ตรวจด้วย dryRun ก่อนย้ายจริงได้)</span>
+<span class="tk-k">const</span> preview = db.<span class="tk-f">migrateFromSpreadsheet</span>(<span class="tk-s">'SPREADSHEET_ID'</span>, {
+  dryRun: <span class="tk-k">true</span>,
+  excludeSheets: [<span class="tk-s">'Dashboard'</span>],
+  headerRows: { Students: <span class="tk-n">2</span> }
+});
 db.<span class="tk-f">importFromSheet</span>(<span class="tk-s">'students'</span>, <span class="tk-s">'SPREADSHEET_ID'</span>, <span class="tk-s">'Sheet1'</span>, { batchSize: <span class="tk-n">500</span> });
 
 <span class="tk-c">// ส่งออกเฉพาะข้อมูลที่กรองแล้วกลับไปที่ Google Sheet</span>
@@ -1817,6 +1823,7 @@ db.<span class="tk-f">syncViewToSheet</span>(<span class="tk-s">'students'</span
             <tr><td><span class="cat bg-violet-soft">TX</span></td><td><code>table.buffer()</code> / <code>table.transaction(fn)</code></td><td>รวมหลายคำสั่งแล้ว commit parallel รอบเดียวแบบ Atomic</td></tr>
             <tr><td><span class="cat bg-amber-soft">OPS</span></td><td><code>db.status()</code> / <code>getFolderUrl()</code> / <code>compactAll()</code></td><td>ตรวจสถานะ Drive API v3, ลิงก์โฟลเดอร์ DB, tombstone และ compact ทุกตาราง</td></tr>
             <tr><td><span class="cat bg-amber-soft">OPS</span></td><td><code>table.compact()</code> / <code>rebuildIndex()</code> / <code>healthCheck()</code></td><td>บำรุงรักษา เคลียร์ tombstone และตรวจสุขภาพ index</td></tr>
+            <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.migrateFromSpreadsheet(ssId?, opts?)</code></td><td>ย้ายทุกแท็บจาก Google Sheet เข้า DriveDB แบบ idempotent พร้อม <code>dryRun</code>, auto-detect PK, <code>excludeSheets</code>, <code>headerRows</code></td></tr>
             <tr><td><span class="cat bg-amber-soft">SHEET</span></td><td><code>db.importFromSheet(...)</code> / <code>exportToSheet(...)</code> / <code>syncViewToSheet(...)</code> / <code>syncAllToSheet()</code></td><td>นำเข้า/ส่งออกกับ Google Sheets (ละ <code>spreadsheetId</code> ได้ใน Sheet-bound script)</td></tr>
             <tr><td><span class="cat bg-indigo-soft">UI</span></td><td><code>db.createSheetMenu(opts?)</code></td><td>สร้างเมนู DriveDB บน Google Sheet UI สำหรับเรียกใช้ใน <code>onOpen()</code></td></tr>
           </tbody>

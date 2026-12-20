@@ -1574,3 +1574,154 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
 
   console.log('PASS [Round 5: standalone auto-naming + ownerScriptId collision guard] - passed!');
 }
+
+// ============================================================
+// ROUND 6: One-call migrateFromSpreadsheet() + dryRun + idempotency
+// ============================================================
+{
+  const { sandbox } = createMockEnv({ enableDriveV3: true, enableParallelFetch: true });
+  const sheetsMap = new Map([
+    [
+      'Students',
+      [
+        ['Report Title', '', '', ''],
+        ['id', 'name', 'score', 'enrolledAt', 'note', 'note'],
+        ['S001', 'Alice', 95, new Date('2026-01-15T00:00:00.000Z'), 'a', 'b'],
+        ['', '', '', '', '', ''],
+        ['', 'Bob', 88, new Date('2026-02-20T00:00:00.000Z'), 'c', 'd']
+      ]
+    ],
+    [
+      'Logs',
+      [
+        ['timestamp', 'message'],
+        ['2026-03-01T10:00:00Z', 'started'],
+        ['2026-03-01T10:05:00Z', 'done']
+      ]
+    ],
+    [
+      'Dashboard',
+      [
+        ['Total Students', 2]
+      ]
+    ]
+  ]);
+
+  function makeMockSheet(name) {
+    return {
+      getName: () => name,
+      getDataRange: () => ({
+        getValues: () => (sheetsMap.get(name) || []).map((row) => row.slice())
+      })
+    };
+  }
+
+  const menuItems = [];
+  sandbox.SpreadsheetApp = {
+    getActiveSpreadsheet: () => ({
+      getId: () => 'MIGRATE_SS_1',
+      getName: () => 'School Legacy Sheet',
+      getSheets: () => Array.from(sheetsMap.keys()).map(makeMockSheet),
+      getSheetByName: (n) => (sheetsMap.has(n) ? makeMockSheet(n) : null)
+    }),
+    openById: (id) => ({
+      getId: () => id,
+      getName: () => 'School Legacy Sheet',
+      getSheets: () => Array.from(sheetsMap.keys()).map(makeMockSheet),
+      getSheetByName: (n) => (sheetsMap.has(n) ? makeMockSheet(n) : null)
+    }),
+    getUi: () => ({
+      createMenu: (title) => {
+        const menu = {
+          title,
+          addItem: (label, fn) => {
+            menuItems.push({ label, fn });
+            return menu;
+          },
+          addSeparator: () => menu,
+          addToUi: () => {}
+        };
+        return menu;
+      }
+    })
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+
+  const db = sandbox.DriveDB.connect('MigrateTestDB', { atRoot: true });
+
+  // 1) dryRun must inspect accurately without creating any tables
+  const dry = db.migrateFromSpreadsheet(null, {
+    dryRun: true,
+    excludeSheets: ['Dashboard'],
+    headerRows: { Students: 2 },
+    tableNames: { Students: 'students', Logs: 'logs' },
+    keepLegacyRow: true
+  });
+
+  assert.equal(dry.dryRun, true);
+  assert.equal(dry.spreadsheetId, 'MIGRATE_SS_1');
+  assert.deepEqual(Array.from(db.listTables()), []);
+  assert.equal(dry.totals.tables, 2);
+  assert.equal(dry.totals.rows, 4);
+  assert.equal(dry.totals.inserted, 0);
+  assert.equal(dry.totals.updated, 0);
+  assert.equal(dry.skippedSheets.length, 1);
+  assert.equal(dry.skippedSheets[0].sheetName, 'Dashboard');
+
+  const dryStudents = dry.tables.find((t) => t.tableName === 'students');
+  assert.ok(dryStudents);
+  assert.equal(dryStudents.headerRow, 2);
+  assert.equal(dryStudents.primaryKey, 'id');
+  assert.equal(dryStudents.primaryKeySource, 'detected');
+  assert.equal(dryStudents.skippedEmptyRows, 1);
+  assert.deepEqual(Array.from(dryStudents.duplicateHeaders), ['note']);
+  assert.equal(dryStudents.rowCount, 2);
+  assert.equal(dryStudents.sampleRow.enrolledAt, '2026-01-15T00:00:00.000Z');
+  assert.equal(dryStudents.sampleRow.note, 'a');
+  assert.equal(dryStudents.sampleRow.note_2, 'b');
+  assert.equal(dryStudents.sampleRow._legacyRow, 3);
+  assert.ok(dryStudents.warnings.length >= 2);
+
+  const dryLogs = dry.tables.find((t) => t.tableName === 'logs');
+  assert.ok(dryLogs);
+  assert.equal(dryLogs.primaryKey, 'id');
+  assert.equal(dryLogs.primaryKeySource, 'generated');
+  assert.equal(dryLogs.sampleRow.id, 'logs_r2');
+
+  // 2) Execute real migration
+  const res1 = db.migrateFromSpreadsheet('MIGRATE_SS_1', {
+    excludeSheets: ['Dashboard'],
+    headerRows: { Students: 2 },
+    tableNames: { Students: 'students', Logs: 'logs' },
+    keepLegacyRow: true,
+    batchSize: 1
+  });
+  assert.equal(res1.dryRun, false);
+  assert.equal(res1.totals.inserted, 4);
+  assert.equal(res1.totals.updated, 0);
+  assert.deepEqual(Array.from(db.listTables()).sort(), ['logs', 'students']);
+  assert.equal(db.table('students').findById('S001').name, 'Alice');
+  assert.equal(db.table('students').findById('students_r5').name, 'Bob');
+  assert.equal(db.table('logs').findById('logs_r2').message, 'started');
+  assert.equal(db.table('logs').findById('logs_r3').message, 'done');
+
+  // 3) Re-running migration is idempotent (updates in place, zero duplicates)
+  const res2 = db.migrateFromSpreadsheet('MIGRATE_SS_1', {
+    excludeSheets: ['Dashboard'],
+    headerRows: { Students: 2 },
+    tableNames: { Students: 'students', Logs: 'logs' },
+    keepLegacyRow: true
+  });
+  assert.equal(res2.totals.inserted, 0);
+  assert.equal(res2.totals.updated, 4);
+  assert.equal(db.table('students').count(), 2);
+  assert.equal(db.table('logs').count(), 2);
+
+  // 4) Optional handlers.migrate menu item
+  db.createSheetMenu({ handlers: { migrate: 'runMigrate' } });
+  assert.ok(menuItems.some((m) => m.fn === 'runMigrate'));
+
+  console.log('PASS [Round 6: migrateFromSpreadsheet + dryRun + idempotency] - passed!');
+}

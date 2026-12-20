@@ -28,7 +28,7 @@
 * **4 Index Types (Bundled in `_idx_bundle.json`):** Primary Key (`O(1)`), Unique (`O(1)`), Inverted (`=`, `in`), และ Range Index (`gt`, `gte`, `lt`, `lte` + `orderBy`/`limit` pushdown)
 * **Atomic Transactions & Batch Buffer:** รวม `insert` + `update` + `delete` หลายคำสั่งไว้ใน RAM แล้ว `.commit()` ลง Drive รอบเดียว พร้อม rollback อัตโนมัติหากติด error
 * **Reliability:** รองรับ `LockService`, Optimistic Locking (`_v` / `expectedVersion`), Soft Delete (Tombstone), `compact()`, `rebuildIndex()`, `healthCheck()`, และ Schema Evolution
-* **Google Sheets Bridge:** `importFromSheet()`, `exportToSheet()`, และ `syncViewToSheet()` (version-gated, zero-impact read-only view) ในตัว
+* **Google Sheets Bridge:** `migrateFromSpreadsheet()` (one-call idempotent migration + `dryRun`), `importFromSheet()`, `exportToSheet()`, และ `syncViewToSheet()` (version-gated, zero-impact read-only view) ในตัว
 
 ---
 
@@ -119,11 +119,11 @@ DriveDB/
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
 > **Library Script ID:** `1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV`  
-> **Version ล่าสุด:** `9` · **Identifier:** `DriveDB`
+> **Version ล่าสุด:** `10` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `9`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `10`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
@@ -294,6 +294,23 @@ students.compact();         // ล้าง tombstone ที่ถูกลบ�
 db.compactAll();            // compact ทุกตารางในฐานข้อมูล
 students.rebuildIndex();    // สร้าง _idx_bundle.json ใหม่จากทุก shard
 
+// One-call migration จาก Google Spreadsheet ทั้งไฟล์ (idempotent ด้วย upsertMany + มี dryRun)
+const preview = db.migrateFromSpreadsheet('SPREADSHEET_ID', {
+  dryRun: true,
+  excludeSheets: ['Dashboard', 'Summary'],
+  headerRows: { Students: 2 },
+  tableNames: { Students: 'students' },
+  keepLegacyRow: true
+});
+Logger.log(JSON.stringify(preview, null, 2)); // ตรวจตาราง/PK/คำเตือนก่อนย้ายจริง
+
+const migrated = db.migrateFromSpreadsheet('SPREADSHEET_ID', {
+  excludeSheets: ['Dashboard', 'Summary'],
+  headerRows: { Students: 2 },
+  tableNames: { Students: 'students' },
+  keepLegacyRow: true
+});
+
 // เมื่อรันใน Sheet-bound script สามารถละ spreadsheetId และ sheetName ได้ (default เป็น Active Sheet)
 db.importFromSheet('students');
 db.syncViewToSheet('students');
@@ -314,8 +331,13 @@ db.syncViewToSheet('students', 'SPREADSHEET_ID', 'ReportView', { status: 'active
 
 // สร้างเมนู DriveDB บน Google Sheet (เรียกใน onOpen)
 function onOpen() {
-  DriveDB.connect().createSheetMenu();
+  DriveDB.connect().createSheetMenu({
+    handlers: {
+      migrate: 'drivedbMigrateAll' // ตัวเลือก: เพิ่มปุ่ม Migrate Sheet to DriveDB
+    }
+  });
 }
+function drivedbMigrateAll() { DriveDB.connect().migrateFromSpreadsheet(); }
 function drivedbSyncAll() { DriveDB.connect().syncAllToSheet(); }
 function drivedbShowStatus() { Logger.log(JSON.stringify(DriveDB.connect().status(), null, 2)); }
 function drivedbCompactAll() { DriveDB.connect().compactAll(); }
@@ -406,7 +428,7 @@ drivedb-gas/
 │   ├── CacheLayer.gs         # L1 RAM + L2 Single-Key / Chunked CacheService
 │   ├── IndexEngine.gs        # PK / Unique / Inverted / Range Index + pushdown
 │   ├── Table.gs              # CRUD, Sharding, Transaction/Buffer, Compact, Rebuild
-│   ├── SheetBridge.gs        # importFromSheet / exportToSheet / syncViewToSheet
+│   ├── SheetBridge.gs        # migrateFromSpreadsheet / importFromSheet / exportToSheet / syncViewToSheet
 │   ├── DriveDB.gs            # Public Factory API (connect / openById / create)
 │   ├── Benchmark.gs          # benchWrite() / benchReadL2() / benchSingleInsert() / benchWriteBreakdown()
 │   └── Test.gs               # Smoke test ใน GAS Editor

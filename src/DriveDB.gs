@@ -232,6 +232,9 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
       var handlers = opts.handlers || {};
       var menu = SpreadsheetApp.getUi().createMenu(title);
       menu.addItem(opts.syncLabel || 'Sync All Tables to Sheet', handlers.sync || 'drivedbSyncAll');
+      if (handlers.migrate) {
+        menu.addItem(opts.migrateLabel || 'Migrate Sheet to DriveDB', handlers.migrate);
+      }
       menu.addItem(opts.statusLabel || 'Database Status', handlers.status || 'drivedbShowStatus');
       menu.addItem(opts.compactLabel || 'Compact Tables', handlers.compact || 'drivedbCompactAll');
       if (handlers.openFolder) {
@@ -264,6 +267,13 @@ DriveDBInternal_.buildDbHandle_ = function (rootFolderId, options) {
         spreadsheetId,
         sheetName,
         filter,
+        options
+      );
+    },
+    migrateFromSpreadsheet: function (spreadsheetId, options) {
+      return DriveDBInternal_.SheetBridge.migrateFromSpreadsheet(
+        dbHandle,
+        spreadsheetId,
         options
       );
     },
