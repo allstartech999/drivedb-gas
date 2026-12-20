@@ -6,8 +6,9 @@
  * Recommended run order:
  *   1. benchWrite()        -> Write / L1 Read / Update / Delete / Compact / Rebuild
  *   2. benchReadL2()       -> Separate execution to measure L2 CacheService hit vs L1 RAM
- *   3. benchSingleInsert() -> (Optional) Compare single insert() overhead vs insertMany()
- *   4. benchCleanup()      -> Trash benchmark folder & clear property
+ *   3. benchSingleInsert()    -> (Optional) Compare single insert() overhead vs insertMany()
+ *   4. benchWriteBreakdown()  -> Measure exact ms of Lock, Cache, Properties, Drive media vs appProperties
+ *   5. benchCleanup()         -> Trash benchmark folder & clear property
  */
 var DRIVEDB_BENCH_PROP_KEY_ = 'DRIVEDB_BENCH_FOLDER_ID';
 
@@ -219,6 +220,228 @@ function benchSingleInsert(count) {
   }
 
   return { driver: info.driver, count: N, totalMs: total, avgMs: avg };
+}
+
+function benchWriteBreakdown(iterations) {
+  var N = iterations || 5;
+  var summary = {
+    iterations: N,
+    driver: DriveDBInternal_.Storage.getDriverName(),
+    avgMs: {},
+    samplesMs: {}
+  };
+
+  function runAvg_(label, fn) {
+    var samples = [];
+    var total = 0;
+    for (var i = 0; i < N; i++) {
+      var t0 = Date.now();
+      fn(i);
+      var ms = Date.now() - t0;
+      samples.push(ms);
+      total += ms;
+    }
+    var avg = Math.round(total / N);
+    summary.avgMs[label] = avg;
+    summary.samplesMs[label] = samples;
+    Logger.log('[BENCH] ' + label + ' avg: ' + avg + ' ms (samples: ' + samples.join(', ') + ')');
+    return avg;
+  }
+
+  Logger.log('=== DriveDB Write Overhead Breakdown (' + N + ' runs each) ===');
+  Logger.log('Driver: ' + summary.driver);
+
+  // 1. LockService overhead
+  if (typeof LockService !== 'undefined' && LockService.getScriptLock) {
+    runAvg_('lock_try_release', function () {
+      var lock = LockService.getScriptLock();
+      if (lock.tryLock(5000)) {
+        lock.releaseLock();
+      }
+    });
+  } else {
+    Logger.log('[BENCH] LockService not available.');
+  }
+
+  // 2. CacheService overhead (putAll + getAll)
+  var cacheKey = 'ddb_bench_breakdown_' + Date.now();
+  var smallPayload = JSON.stringify({
+    v: 1,
+    rowCount: 1000,
+    tombstones: 12,
+    updatedAt: new Date().toISOString(),
+    note: 'sample-meta-payload-for-drivedb-latency-breakdown'
+  });
+  if (typeof CacheService !== 'undefined' && CacheService.getScriptCache) {
+    var cache = CacheService.getScriptCache();
+    runAvg_('cache_putAll', function (i) {
+      var m = {};
+      m[cacheKey] = smallPayload + i;
+      cache.putAll(m, 300);
+    });
+    runAvg_('cache_getAll', function () {
+      cache.getAll([cacheKey]);
+    });
+    try {
+      cache.remove(cacheKey);
+    } catch (e) {
+      // ignore cleanup error
+    }
+  } else {
+    Logger.log('[BENCH] CacheService not available.');
+  }
+
+  // 3. PropertiesService overhead (Mini-WAL candidate)
+  var propKey = 'DRIVEDB_BENCH_BREAKDOWN_PROP';
+  if (typeof PropertiesService !== 'undefined' && PropertiesService.getScriptProperties) {
+    var props = PropertiesService.getScriptProperties();
+    runAvg_('props_set', function (i) {
+      props.setProperty(propKey, smallPayload + i);
+    });
+    runAvg_('props_get', function () {
+      props.getProperty(propKey);
+    });
+    try {
+      props.deleteProperty(propKey);
+    } catch (e2) {
+      // ignore cleanup error
+    }
+  } else {
+    Logger.log('[BENCH] PropertiesService not available.');
+  }
+
+  // 4. Google Drive REST v3: media upload vs metadata appProperties PATCH
+  var canHttp =
+    summary.driver === 'drive_v3' &&
+    typeof UrlFetchApp !== 'undefined' &&
+    UrlFetchApp &&
+    typeof UrlFetchApp.fetch === 'function' &&
+    typeof UrlFetchApp.fetchAll === 'function' &&
+    typeof ScriptApp !== 'undefined' &&
+    ScriptApp &&
+    typeof ScriptApp.getOAuthToken === 'function';
+
+  if (canHttp) {
+    var f1 = DriveDBInternal_.Storage.createJsonFile(
+      'ddb_bench_tmp_1_' + Date.now() + '.json',
+      null,
+      { init: true }
+    );
+    var f2 = DriveDBInternal_.Storage.createJsonFile(
+      'ddb_bench_tmp_2_' + Date.now() + '.json',
+      null,
+      { init: true }
+    );
+    var token = ScriptApp.getOAuthToken();
+    var authHeader = { Authorization: 'Bearer ' + token };
+
+    function makeMediaPatchReq_(fileId, body) {
+      return {
+        url:
+          'https://www.googleapis.com/upload/drive/v3/files/' +
+          encodeURIComponent(fileId) +
+          '?uploadType=media&fields=id',
+        method: 'patch',
+        contentType: 'application/json; charset=UTF-8',
+        headers: authHeader,
+        payload: body,
+        muteHttpExceptions: true
+      };
+    }
+
+    function makeMetaPatchReq_(fileId, versionNo) {
+      return {
+        url:
+          'https://www.googleapis.com/drive/v3/files/' +
+          encodeURIComponent(fileId) +
+          '?fields=id,appProperties',
+        method: 'patch',
+        contentType: 'application/json; charset=UTF-8',
+        headers: authHeader,
+        payload: JSON.stringify({
+          appProperties: {
+            v: String(versionNo),
+            rc: '1000',
+            tb: '12',
+            ts: String(Date.now())
+          }
+        }),
+        muteHttpExceptions: true
+      };
+    }
+
+    try {
+      runAvg_('drive_patch_media_1file', function (i) {
+        UrlFetchApp.fetch(
+          'https://www.googleapis.com/upload/drive/v3/files/' +
+            encodeURIComponent(f1.id) +
+            '?uploadType=media&fields=id',
+          {
+            method: 'patch',
+            contentType: 'application/json; charset=UTF-8',
+            headers: authHeader,
+            payload: smallPayload + i,
+            muteHttpExceptions: true
+          }
+        );
+      });
+
+      runAvg_('drive_patch_appProperties_1file', function (i) {
+        UrlFetchApp.fetch(
+          'https://www.googleapis.com/drive/v3/files/' +
+            encodeURIComponent(f2.id) +
+            '?fields=id,appProperties',
+          {
+            method: 'patch',
+            contentType: 'application/json; charset=UTF-8',
+            headers: authHeader,
+            payload: JSON.stringify({
+              appProperties: {
+                v: String(i + 1),
+                rc: '1000',
+                tb: '12',
+                ts: String(Date.now())
+              }
+            }),
+            muteHttpExceptions: true
+          }
+        );
+      });
+
+      runAvg_('drive_1phase_parallel_2media', function (i) {
+        UrlFetchApp.fetchAll([
+          makeMediaPatchReq_(f1.id, smallPayload + i),
+          makeMediaPatchReq_(f2.id, smallPayload + i)
+        ]);
+      });
+
+      runAvg_('drive_2phase_media_then_media', function (i) {
+        UrlFetchApp.fetchAll([makeMediaPatchReq_(f1.id, smallPayload + i)]);
+        UrlFetchApp.fetchAll([makeMediaPatchReq_(f2.id, smallPayload + i)]);
+      });
+
+      runAvg_('drive_2phase_media_then_appProps', function (i) {
+        UrlFetchApp.fetchAll([makeMediaPatchReq_(f1.id, smallPayload + i)]);
+        UrlFetchApp.fetchAll([makeMetaPatchReq_(f2.id, i + 1)]);
+      });
+    } finally {
+      try {
+        DriveDBInternal_.Storage.trashFile(f1.id);
+      } catch (ce1) {
+        Logger.log('Manual cleanup needed for temp file: ' + f1.id);
+      }
+      try {
+        DriveDBInternal_.Storage.trashFile(f2.id);
+      } catch (ce2) {
+        Logger.log('Manual cleanup needed for temp file: ' + f2.id);
+      }
+    }
+  } else {
+    Logger.log('[BENCH] Drive REST v3 HTTP tests skipped (enable Drive API v3 to run).');
+  }
+
+  Logger.log('=== Summary ===\n' + JSON.stringify(summary, null, 2));
+  return summary;
 }
 
 function benchCleanup() {
