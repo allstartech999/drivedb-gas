@@ -37,6 +37,7 @@ var DriveDB = (function () {
     NOT_FOUND: 'NOT_FOUND',
     VALIDATION_ERROR: 'VALIDATION_ERROR',
     VERSION_CONFLICT: 'VERSION_CONFLICT',
+    OWNER_CONFLICT: 'OWNER_CONFLICT',
     STORAGE_ERROR: 'STORAGE_ERROR',
     INVALID_ARGUMENT: 'INVALID_ARGUMENT'
   };
@@ -588,6 +589,24 @@ var DriveDB = (function () {
       return null;
     }
 
+    function getFileName(fileId) {
+      if (hasDriveV3_()) {
+        try {
+          var res = Drive.Files.get(fileId, { fields: 'name' });
+          return res && res.name ? String(res.name) : null;
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          } else {
+            throw err;
+          }
+        }
+      }
+      var file = DriveApp.getFileById(fileId);
+      var name = file && typeof file.getName === 'function' ? file.getName() : null;
+      return name ? String(name) : null;
+    }
+
     function getRootFolderId() {
       if (rootFolderIdCache_) return rootFolderIdCache_;
       if (hasDriveV3_()) {
@@ -626,6 +645,7 @@ var DriveDB = (function () {
       writeJsonFilesBatch: writeJsonFilesBatch,
       trashFile: trashFile,
       getFileParentId: getFileParentId,
+      getFileName: getFileName,
       getRootFolderId: getRootFolderId,
       getDriverName: getDriverName
     };
@@ -3390,6 +3410,7 @@ var DriveDB = (function () {
         dbId: DriveDBInternal_.uuid().slice(0, 8),
         rootFolderId: rootFolderId,
         tablesFolderId: tablesFolder.id,
+        ownerScriptId: DriveDBInternal_.getCurrentScriptId_(),
         createdAt: DriveDBInternal_.nowIso(),
         updatedAt: DriveDBInternal_.nowIso(),
         tables: {}
@@ -3494,6 +3515,7 @@ var DriveDB = (function () {
     var dbHandle = {
       id: initialManifest.dbId,
       folderId: rootFolderId,
+      ownerScriptId: initialManifest.ownerScriptId || null,
       driver: Storage.getDriverName(),
       defineTable: function (name, schema) {
         return context.defineTable(name, schema);
@@ -3600,6 +3622,7 @@ var DriveDB = (function () {
           dbId: m.dbId,
           folderId: m.rootFolderId,
           folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
+          ownerScriptId: m.ownerScriptId || null,
           driver: Storage.getDriverName(),
           tables: Object.keys(m.tables),
           createdAt: m.createdAt,
@@ -3646,6 +3669,7 @@ var DriveDB = (function () {
           dbId: m.dbId,
           folderId: m.rootFolderId,
           folderUrl: 'https://drive.google.com/drive/folders/' + m.rootFolderId,
+          ownerScriptId: m.ownerScriptId || null,
           driver: driver,
           driveApiV3Enabled: driver === 'drive_v3',
           tableCount: tableNames.length,
@@ -3662,17 +3686,100 @@ var DriveDB = (function () {
   };
 
   /**
-   * Try to get the parent folder ID of the currently running standalone Apps Script file.
-   * Returns null if unavailable, inaccessible, or if the script sits directly at My Drive root.
+   * Return the current Apps Script project ID, or null if unavailable.
    * @returns {string|null}
    */
-  DriveDBInternal_.getScriptParentFolderId_ = function () {
+  DriveDBInternal_.getCurrentScriptId_ = function () {
     if (typeof ScriptApp === 'undefined' || !ScriptApp || typeof ScriptApp.getScriptId !== 'function') {
       return null;
     }
     try {
       var scriptId = ScriptApp.getScriptId();
-      if (!scriptId) return null;
+      return scriptId ? String(scriptId).trim() : null;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  /**
+   * Try to get the file name of the given Apps Script project ID from Google Drive.
+   * Returns null if unavailable or inaccessible.
+   * @param {string} scriptId
+   * @returns {string|null}
+   */
+  DriveDBInternal_.getScriptFileName_ = function (scriptId) {
+    if (!scriptId || !DriveDBInternal_.Storage || typeof DriveDBInternal_.Storage.getFileName !== 'function') {
+      return null;
+    }
+    try {
+      var name = DriveDBInternal_.Storage.getFileName(scriptId);
+      var trimmed = name ? String(name).trim() : '';
+      return trimmed || null;
+    } catch (e) {
+      return null;
+    }
+  };
+
+  /**
+   * Resolve the default database folder name for a standalone Apps Script project:
+   *   - Uses "<Script Name> - DB" when ScriptApp.getScriptId() and file name are available.
+   *   - Falls back to "DriveDB - <scriptId[:8]>" when only scriptId is available.
+   *   - Falls back to "DriveDB" when running outside Apps Script / scriptId is unavailable.
+   * @returns {string}
+   */
+  DriveDBInternal_.resolveStandaloneDefaultDbName_ = function () {
+    var scriptId = DriveDBInternal_.getCurrentScriptId_();
+    if (!scriptId) {
+      return DriveDBInternal_.DEFAULT_DB_NAME;
+    }
+    var scriptName = DriveDBInternal_.getScriptFileName_(scriptId);
+    if (scriptName) {
+      return scriptName + ' - DB';
+    }
+    return DriveDBInternal_.DEFAULT_DB_NAME + ' - ' + scriptId.slice(0, 8);
+  };
+
+  /**
+   * Guard against two different Apps Script projects silently attaching to the same DB folder
+   * via connect() / connectByName(). Explicit openById() bypasses this check for intentional sharing.
+   * @param {Object} db
+   * @param {string} dbName
+   */
+  DriveDBInternal_.assertOwnerMatch_ = function (db, dbName) {
+    var currentScriptId = DriveDBInternal_.getCurrentScriptId_();
+    if (!currentScriptId || !db) return;
+    var ownerScriptId = db.ownerScriptId || null;
+    if (ownerScriptId && ownerScriptId !== currentScriptId) {
+      throw DriveDBInternal_.makeError(
+        DriveDBInternal_.ERROR_CODES.OWNER_CONFLICT,
+        'Database folder "' +
+          dbName +
+          '" (' +
+          db.folderId +
+          ') belongs to another Apps Script project (' +
+          ownerScriptId +
+          '). Use a unique DB name or call DriveDB.openById("' +
+          db.folderId +
+          '") to share it intentionally.',
+        {
+          folderId: db.folderId,
+          dbName: dbName,
+          ownerScriptId: ownerScriptId,
+          currentScriptId: currentScriptId
+        }
+      );
+    }
+  };
+
+  /**
+   * Try to get the parent folder ID of the currently running standalone Apps Script file.
+   * Returns null if unavailable, inaccessible, or if the script sits directly at My Drive root.
+   * @returns {string|null}
+   */
+  DriveDBInternal_.getScriptParentFolderId_ = function () {
+    var scriptId = DriveDBInternal_.getCurrentScriptId_();
+    if (!scriptId) return null;
+    try {
       var parentId = DriveDBInternal_.Storage.getFileParentId(scriptId);
       if (!parentId) return null;
       var rootId = DriveDBInternal_.Storage.getRootFolderId
@@ -3867,6 +3974,10 @@ var DriveDB = (function () {
       ? openById(existing.id, opts)
       : create(dbName, resolvedParentId, opts);
 
+    if (existing) {
+      DriveDBInternal_.assertOwnerMatch_(db, dbName);
+    }
+
     if (props) {
       props.setProperty(propKey, db.folderId);
     }
@@ -3950,7 +4061,7 @@ var DriveDB = (function () {
         return connectBesideSheet(null, opts);
       }
       return connectByName(
-        DriveDBInternal_.DEFAULT_DB_NAME,
+        DriveDBInternal_.resolveStandaloneDefaultDbName_(),
         hasExplicitParent ? opts.parentFolderId : null,
         opts
       );

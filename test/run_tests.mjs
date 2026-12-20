@@ -1427,3 +1427,115 @@ runSuite('Drive API v3 + Parallel UrlFetchApp.fetchAll', true, false, true);
 
   console.log('PASS [Round 4: _s:2 viewer decoding, null range guard, atomic upsert, count(filter)] - passed!');
 }
+
+// Round 5: Standalone auto-naming by script name + ownerScriptId collision guard
+{
+  const sharedEnv = createMockEnv({ useDriveV3: true });
+  const sharedFolderId = 'SHARED_SCRIPTS_FOLDER';
+  const scriptAId = 'SCRIPT_ALPHA_123456';
+  const scriptBId = 'SCRIPT_BETA_987654';
+  const scriptCId = 'SCRIPT_GAMMA_555555';
+
+  sharedEnv.folders.set(sharedFolderId, {
+    id: sharedFolderId,
+    name: 'Shared Scripts',
+    parentId: 'ROOT',
+    trashed: false
+  });
+  sharedEnv.files.set(scriptAId, {
+    id: scriptAId,
+    name: 'LeaveApp',
+    parentId: sharedFolderId,
+    content: '',
+    trashed: false
+  });
+  sharedEnv.files.set(scriptBId, {
+    id: scriptBId,
+    name: 'InventoryApp',
+    parentId: sharedFolderId,
+    content: '',
+    trashed: false
+  });
+  sharedEnv.files.set(scriptCId, {
+    id: scriptCId,
+    name: '   ', // blank name -> triggers scriptId[:8] fallback
+    parentId: sharedFolderId,
+    content: '',
+    trashed: false
+  });
+
+  function makeScriptCtx(scriptId) {
+    const scriptProps = new Map();
+    const scriptCache = new Map();
+    const ctxSandbox = Object.assign({}, sharedEnv.sandbox, {
+      ScriptApp: { getScriptId: () => scriptId },
+      PropertiesService: {
+        getScriptProperties: () => ({
+          getProperty: (k) => (scriptProps.has(k) ? scriptProps.get(k) : null),
+          setProperty: (k, v) => scriptProps.set(k, String(v)),
+          deleteProperty: (k) => scriptProps.delete(k)
+        })
+      },
+      CacheService: {
+        getScriptCache: () => ({
+          get: (k) => (scriptCache.has(k) ? scriptCache.get(k) : null),
+          put: (k, v) => scriptCache.set(k, v),
+          remove: (k) => scriptCache.delete(k),
+          getAll: (keys) => {
+            const out = {};
+            for (const k of keys) if (scriptCache.has(k)) out[k] = scriptCache.get(k);
+            return out;
+          },
+          putAll: (obj) => {
+            for (const [k, v] of Object.entries(obj)) scriptCache.set(k, v);
+          },
+          removeAll: (keys) => {
+            for (const k of keys) scriptCache.delete(k);
+          }
+        })
+      }
+    });
+    vm.createContext(ctxSandbox);
+    vm.runInContext(bundleCode, ctxSandbox);
+    return ctxSandbox.DriveDB;
+  }
+
+  const dbApiA = makeScriptCtx(scriptAId);
+  const dbApiB = makeScriptCtx(scriptBId);
+  const dbApiC = makeScriptCtx(scriptCId);
+
+  // 1) Zero-config connect() in same folder isolates DBs by script name
+  const dbA = dbApiA.connect();
+  const dbB = dbApiB.connect();
+  const dbC = dbApiC.connect();
+
+  assert.notEqual(dbA.folderId, dbB.folderId);
+  assert.notEqual(dbA.folderId, dbC.folderId);
+  assert.equal(sharedEnv.folders.get(dbA.folderId).name, 'LeaveApp - DB');
+  assert.equal(sharedEnv.folders.get(dbA.folderId).parentId, sharedFolderId);
+  assert.equal(sharedEnv.folders.get(dbB.folderId).name, 'InventoryApp - DB');
+  assert.equal(sharedEnv.folders.get(dbB.folderId).parentId, sharedFolderId);
+  assert.equal(sharedEnv.folders.get(dbC.folderId).name, 'DriveDB - SCRIPT_G');
+  assert.equal(dbA.ownerScriptId, scriptAId);
+  assert.equal(dbB.ownerScriptId, scriptBId);
+  assert.equal(dbA.info().ownerScriptId, scriptAId);
+  assert.equal(dbA.status().ownerScriptId, scriptAId);
+
+  // Re-connecting from Script A returns the exact same DB
+  assert.equal(dbApiA.connect().folderId, dbA.folderId);
+
+  // 2) Same explicit DB name in same folder throws OWNER_CONFLICT for another script
+  const namedA = dbApiA.connect('SharedNameDB');
+  assert.equal(namedA.ownerScriptId, scriptAId);
+  assert.throws(
+    () => dbApiB.connect('SharedNameDB'),
+    (err) => err && err.code === 'OWNER_CONFLICT' && err.details && err.details.ownerScriptId === scriptAId
+  );
+
+  // 3) Explicit openById() bypasses owner guard for intentional sharing
+  const sharedOpen = dbApiB.openById(namedA.folderId);
+  assert.equal(sharedOpen.folderId, namedA.folderId);
+  assert.equal(sharedOpen.ownerScriptId, scriptAId);
+
+  console.log('PASS [Round 5: standalone auto-naming + ownerScriptId collision guard] - passed!');
+}

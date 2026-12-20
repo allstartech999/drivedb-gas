@@ -458,6 +458,24 @@ DriveDBInternal_.Storage = (function () {
     return null;
   }
 
+  function getFileName(fileId) {
+    if (hasDriveV3_()) {
+      try {
+        var res = Drive.Files.get(fileId, { fields: 'name' });
+        return res && res.name ? String(res.name) : null;
+      } catch (err) {
+        if (isDriveV3DisabledError_(err)) {
+          driveV3Disabled_ = true;
+        } else {
+          throw err;
+        }
+      }
+    }
+    var file = DriveApp.getFileById(fileId);
+    var name = file && typeof file.getName === 'function' ? file.getName() : null;
+    return name ? String(name) : null;
+  }
+
   function getRootFolderId() {
     if (rootFolderIdCache_) return rootFolderIdCache_;
     if (hasDriveV3_()) {
@@ -496,6 +514,7 @@ DriveDBInternal_.Storage = (function () {
     writeJsonFilesBatch: writeJsonFilesBatch,
     trashFile: trashFile,
     getFileParentId: getFileParentId,
+    getFileName: getFileName,
     getRootFolderId: getRootFolderId,
     getDriverName: getDriverName
   };
