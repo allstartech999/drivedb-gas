@@ -1317,25 +1317,25 @@
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">insertMany(1000)</span>
-            <span class="bench-nums"><span>3,920 ms → <strong>2,315 ms</strong></span><span class="badge-gain">-41% · 1.7×</span></span>
+            <span class="bench-nums"><span>3,920 ms → <strong>2,570 ms</strong></span><span class="badge-gain">-34% · 1.5×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:77%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:46%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:51%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">update(1 row)</span>
-            <span class="bench-nums"><span>4,716 ms → <strong>1,179 ms</strong></span><span class="badge-gain">-75% · 4.0×</span></span>
+            <span class="bench-nums"><span>4,716 ms → <strong>1,238 ms</strong></span><span class="badge-gain">-74% · 3.8×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:93%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:23%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:24%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">updateMany(50 rows)</span>
-            <span class="bench-nums"><span>3,983 ms → <strong>1,285 ms</strong></span><span class="badge-gain">-68% · 3.1×</span></span>
+            <span class="bench-nums"><span>3,983 ms → <strong>1,266 ms</strong></span><span class="badge-gain">-68% · 3.1×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:79%"></div></div>
           <div class="bar-track"><div class="bar-fill new" style="width:25%"></div></div>
@@ -1344,37 +1344,37 @@
         <div class="bench-row">
           <div class="bench-meta">
             <span class="bench-name">delete(1 row)</span>
-            <span class="bench-nums"><span>5,066 ms → <strong>1,231 ms</strong></span><span class="badge-gain">-76% · 4.1×</span></span>
+            <span class="bench-nums"><span>5,066 ms → <strong>1,433 ms</strong></span><span class="badge-gain">-72% · 3.5×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:100%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:24%"></div></div>
-        </div>
-
-        <div class="bench-row">
-          <div class="bench-meta">
-            <span class="bench-name">deleteMany(50 rows)</span>
-            <span class="bench-nums"><span>4,317 ms → <strong>1,537 ms</strong></span><span class="badge-gain">-64% · 2.8×</span></span>
-          </div>
-          <div class="bar-track"><div class="bar-fill old" style="width:85%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:30%"></div></div>
-        </div>
-
-        <div class="bench-row">
-          <div class="bench-meta">
-            <span class="bench-name">compact()</span>
-            <span class="bench-nums"><span>4,914 ms → <strong>1,430 ms</strong></span><span class="badge-gain">-71% · 3.4×</span></span>
-          </div>
-          <div class="bar-track"><div class="bar-fill old" style="width:97%"></div></div>
           <div class="bar-track"><div class="bar-fill new" style="width:28%"></div></div>
         </div>
 
         <div class="bench-row">
           <div class="bench-meta">
+            <span class="bench-name">deleteMany(50 rows)</span>
+            <span class="bench-nums"><span>4,317 ms → <strong>1,244 ms</strong></span><span class="badge-gain">-71% · 3.5×</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-fill old" style="width:85%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:25%"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
+            <span class="bench-name">compact()</span>
+            <span class="bench-nums"><span>4,914 ms → <strong>1,307 ms</strong></span><span class="badge-gain">-73% · 3.8×</span></span>
+          </div>
+          <div class="bar-track"><div class="bar-fill old" style="width:97%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:26%"></div></div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-meta">
             <span class="bench-name">rebuildIndex()</span>
-            <span class="bench-nums"><span>3,055 ms → <strong>1,712 ms</strong></span><span class="badge-gain">-44% · 1.8×</span></span>
+            <span class="bench-nums"><span>3,055 ms → <strong>1,508 ms</strong></span><span class="badge-gain">-51% · 2.0×</span></span>
           </div>
           <div class="bar-track"><div class="bar-fill old" style="width:60%"></div></div>
-          <div class="bar-track"><div class="bar-fill new" style="width:34%"></div></div>
+          <div class="bar-track"><div class="bar-fill new" style="width:30%"></div></div>
         </div>
       </div>
     </section>
@@ -1455,7 +1455,7 @@
             <span class="setup-step-num">2</span>
             <div>
               <h3>วาง Script ID → Look up → Add</h3>
-              <p>วาง Script ID ด้านล่าง กด <strong>Look up</strong> เลือก Version <strong>7</strong> ตั้ง Identifier เป็น <strong>DriveDB</strong> แล้วกด <strong>Add</strong></p>
+              <p>วาง Script ID ด้านล่าง กด <strong>Look up</strong> เลือก Version <strong>9</strong> ตั้ง Identifier เป็น <strong>DriveDB</strong> แล้วกด <strong>Add</strong></p>
             </div>
           </div>
           <div class="setup-id-bar">
@@ -1486,7 +1486,7 @@
               <!-- Version -->
               <text x="44" y="122" font-family="sans-serif" font-size="10.5" fill="#475569">Version</text>
               <rect x="44" y="128" width="175" height="30" rx="6" fill="#ffffff" stroke="#10b981" stroke-width="1.6"/>
-              <text x="56" y="147" font-family="sans-serif" font-size="11" font-weight="600" fill="#0f172a">6 (v1.0.5 - 2PC + Retry + Gzip)</text>
+              <text x="56" y="147" font-family="sans-serif" font-size="11" font-weight="600" fill="#0f172a">9 (appProperties + setMany)</text>
               <circle cx="218" cy="128" r="9" fill="#10b981"/>
               <text x="218" y="132" text-anchor="middle" font-family="sans-serif" font-size="10" font-weight="700" fill="#fff">3</text>
               <!-- Identifier -->
@@ -1709,7 +1709,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
       <div class="tab-panel" id="panel-lib">
         <div class="code-wrap">
           <div class="code-head">
-            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 6 · Identifier: DriveDB</span>
+            <span><span class="win-dots"><span style="background:#f43f5e"></span><span style="background:#f59e0b"></span><span style="background:#10b981"></span></span>Libraries → + Add (Script ID) · Version 9 · Identifier: DriveDB</span>
             <button class="copy-btn" type="button" data-copy="code-lib">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <rect x="9" y="9" width="13" height="13" rx="2"></rect>
@@ -1720,7 +1720,7 @@ tx.<span class="tk-f">commit</span>();</code></pre>
           </div>
           <pre id="code-lib"><code><span class="tk-c">// 1. ในโปรเจกต์ GAS กด "+" ที่ Libraries แล้ววาง Script ID นี้:</span>
 <span class="tk-c">//    1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV</span>
-<span class="tk-c">//    เลือก Version: 5  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
+<span class="tk-c">//    เลือก Version: 9  |  Identifier: DriveDB  |  เปิด Service: Drive API (v3)</span>
 
 <span class="tk-c">// 2. เชื่อมต่อฐานข้อมูล (เลือกใช้แบบใดแบบหนึ่ง)</span>
 <span class="tk-k">const</span> db  = DriveDB.<span class="tk-f">connect</span>();                    <span class="tk-c">// Sheet-bound: วางข้างไฟล์ Sheet | Standalone: My Drive root</span>

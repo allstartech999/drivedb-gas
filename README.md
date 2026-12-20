@@ -21,8 +21,10 @@
 * **Parallel Writes (`UrlFetchApp.fetchAll()`):** เขียน `shard` + `bundle` + `meta` พร้อมกันในรอบเดียวผ่าน Drive REST API v3 ช่วยลดเวลา Write ลง **2.1× – 2.6×**
 * **2-Layer Cache (L1 RAM + L2 Chunked CacheService):**
   * **Single-Key Fast Path:** ข้อมูล ≤ 80 KB เก็บใน key เดียว ลด RPC ของ CacheService ลงครึ่งหนึ่ง
+  * **Batched L2 Commit (`cache.setMany()`):** รวมการอัปเดต `shard` + `_idx_bundle` + `_meta` หลังเขียนเสร็จใน `cache.putAll()` รอบเดียว
   * **Auto-Chunking:** ข้อมูล > 80 KB (รองรับภาษาไทย/UTF-8 เต็มรูปแบบ) ถูกหั่นอัตโนมัติไม่ให้เกินลิมิต 100 KB ของ GAS
-  * **Zero-Clone L1 Read:** อ่านภายใน execution เดียวกันได้เร็วระดับ **0–1 ms**
+  * **Zero-Clone L1 Read:** อ่านภายใน execution เดียวกันได้เร็วระดับ **0–2 ms**
+* **Fast 2PC Metadata Commit (`appProperties`):** Phase 2 commit pointer ของ `_meta.json` ใช้ metadata-only `PATCH` ผ่าน Drive API v3 (`appProperties`, ~2.2× เร็วกว่า `uploadType=media` และตัด spike 3–4.7 วิ) พร้อม fallback กลับไปเขียนไฟล์ `_meta.json` อัตโนมัติเมื่อเกินงบขนาดหรือไม่ได้เปิด Drive v3
 * **4 Index Types (Bundled in `_idx_bundle.json`):** Primary Key (`O(1)`), Unique (`O(1)`), Inverted (`=`, `in`), และ Range Index (`gt`, `gte`, `lt`, `lte` + `orderBy`/`limit` pushdown)
 * **Atomic Transactions & Batch Buffer:** รวม `insert` + `update` + `delete` หลายคำสั่งไว้ใน RAM แล้ว `.commit()` ลง Drive รอบเดียว พร้อม rollback อัตโนมัติหากติด error
 * **Reliability:** รองรับ `LockService`, Optimistic Locking (`_v` / `expectedVersion`), Soft Delete (Tombstone), `compact()`, `rebuildIndex()`, `healthCheck()`, และ Schema Evolution
@@ -34,22 +36,38 @@
 
 ทดสอบบนตาราง `students` จำนวน **1,000 แถว** (`drive_v3`, มี `unique: ['code']`, `indexes: ['grade','room','status']`, `rangeIndexes: ['score']`):
 
-### Write & L1 Read (`benchWrite()`)
+### Write & L1 Read (`benchWrite()` — Library Version `9`)
 
-| คำสั่ง | Sequential Writes (เดิม) | Parallel + L2 Optimizations (ล่าสุด) | ผลต่าง |
+| คำสั่ง | Sequential Writes (เดิม) | Parallel + `appProperties` 2PC + `setMany()` (v9) | ผลต่าง |
 | :--- | ---: | ---: | ---: |
-| `insertMany(1000)` | 3,920 ms | **2,315 ms** | **-41% (1.7×)** |
-| `update(1 row)` | 4,716 ms | **1,179 ms** | **-75% (4.0×)** |
-| `updateMany(50 rows)` | 3,983 ms | **1,285 ms** | **-68% (3.1×)** |
-| `delete(1 row)` | 5,066 ms | **1,231 ms** | **-76% (4.1×)** |
-| `deleteMany(50 rows)` | 4,317 ms | **1,537 ms** | **-64% (2.8×)** |
-| `transaction(10 ins + 10 upd + 5 del)` | — | **1,242 ms** | — |
-| `compact()` | 4,914 ms | **1,430 ms** | **-71% (3.4×)** |
-| `rebuildIndex()` | 3,055 ms | **1,712 ms** | **-44% (1.8×)** |
+| `insertMany(1000)` | 3,920 ms | **2,570 ms** | **-34% (1.5×)** |
+| `update(1 row)` | 4,716 ms | **1,238 ms** | **-74% (3.8×)** |
+| `updateMany(50 rows)` | 3,983 ms | **1,266 ms** | **-68% (3.1×)** |
+| `delete(1 row)` | 5,066 ms | **1,433 ms** | **-72% (3.5×)** |
+| `deleteMany(50 rows)` | 4,317 ms | **1,244 ms** | **-71% (3.5×)** |
+| `transaction(10 ins + 10 upd + 5 del)` | — | **1,290 ms** | — |
+| `compact()` | 4,914 ms | **1,307 ms** | **-73% (3.8×)** |
+| `rebuildIndex()` | 3,055 ms | **1,508 ms** | **-51% (2.0×)** |
+| `healthCheck()` (`forceFresh`) | — | **416–519 ms** | — |
 | `findById` (L1 warm) | 0 ms | **0 ms** | — |
 | `findUnique` (L1 warm) | 0 ms | **0 ms** | — |
-| `where` compound index (L1 warm) | 0 ms | **1 ms** | — |
-| `where` range + sort + limit (L1 warm) | 0 ms | **1 ms** | — |
+| `where` compound index (L1 warm) | 0 ms | **2 ms** | — |
+| `where` range + sort + limit (L1 warm) | 0 ms | **0 ms** | — |
+
+### Write Overhead Breakdown (`benchWriteBreakdown()` — 5 runs avg)
+
+| รายการ | ค่าเฉลี่ย | หมายเหตุ |
+| :--- | ---: | :--- |
+| `cache_getAll` | **41 ms** | อ่าน L2 CacheService |
+| `props_get` | **77 ms** | อ่าน PropertiesService |
+| `cache_putAll` | **139 ms** | เขียน L2 CacheService (รวมรอบเดียวผ่าน `setMany()`) |
+| `lock_try_release` | **288 ms** | `LockService.tryLock()` + `releaseLock()` |
+| `props_set` | **388 ms** | เขียน PropertiesService |
+| `drive_patch_appProperties_1file` | **652 ms** | metadata-only `PATCH` (Phase 2 ใหม่) |
+| `drive_1phase_parallel_2media` | **1,421 ms** | ยิง 2 ไฟล์พร้อมกันใน `fetchAll()` |
+| `drive_patch_media_1file` | **1,455 ms** | `uploadType=media` 1 ไฟล์ |
+| `drive_2phase_media_then_appProps` | **1,960 ms** | 2PC แบบใหม่ (**-42%** เทียบ `media → media`) |
+| `drive_2phase_media_then_media` | **3,387 ms** | 2PC แบบเดิม (แกว่ง 2,545–4,702 ms) |
 
 ### Cold Execution L2 CacheService (`benchReadL2()`)
 
@@ -101,11 +119,11 @@ DriveDB/
 ### วิธีที่ 2: เพิ่มเป็น GAS Library (แชร์ใช้หลายโปรเจกต์)
 
 > **Library Script ID:** `1cVgGEn0-txROQBDTkoEV21Zqkn7GTcZPGpkNo2KBHkEHuL9BZsL37WpV`  
-> **Version ล่าสุด:** `7` · **Identifier:** `DriveDB`
+> **Version ล่าสุด:** `9` · **Identifier:** `DriveDB`
 
 1. *(ฝั่งเจ้าของ Library)* แชร์สิทธิ์โปรเจกต์ DriveDB ให้ผู้ใช้งานอย่างน้อย **Viewer (ผู้มีสิทธิ์อ่าน)**
 2. *(ฝั่งผู้ใช้)* เปิดโปรเจกต์ GAS ของตัวเอง → เมนูซ้าย **Libraries** → กด **`+`**
-3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `7`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
+3. วาง Script ID ด้านบน → กด **Look up** → เลือก **Version `9`** → ตั้ง Identifier เป็น **`DriveDB`** → กด **Add**
 4. เปิด **Services** → **Drive API (`v3`)** ในโปรเจกต์ของผู้ใช้ เพื่อให้ Library ใช้โหมดความเร็วสูงและ Parallel Write อัตโนมัติ
 5. กด Run ครั้งแรกเพื่ออนุญาตสิทธิ์ Google Drive (และ Google Sheets ถ้าใช้ `connectBesideSheet` / `syncViewToSheet`)
 
@@ -390,7 +408,7 @@ drivedb-gas/
 │   ├── Table.gs              # CRUD, Sharding, Transaction/Buffer, Compact, Rebuild
 │   ├── SheetBridge.gs        # importFromSheet / exportToSheet / syncViewToSheet
 │   ├── DriveDB.gs            # Public Factory API (connect / openById / create)
-│   ├── Benchmark.gs          # benchWrite() / benchReadL2() / benchSingleInsert()
+│   ├── Benchmark.gs          # benchWrite() / benchReadL2() / benchSingleInsert() / benchWriteBreakdown()
 │   └── Test.gs               # Smoke test ใน GAS Editor
 ├── dist/
 │   └── DriveDB.gs            # Single-file drop-in bundle
