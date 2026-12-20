@@ -62,7 +62,32 @@ function drivedbViewerLoadFolder(rawFolderInput) {
     var tInfo = manifest.tables[name] || {};
     var meta = {};
     if (tInfo.metaFileId) {
-      meta = JSON.parse(DriveApp.getFileById(tInfo.metaFileId).getBlob().getDataAsString());
+      if (typeof Drive !== 'undefined' && Drive && Drive.Files && typeof Drive.Files.get === 'function') {
+        try {
+          var metaRes = Drive.Files.get(tInfo.metaFileId, { fields: 'appProperties' });
+          var ap = metaRes && metaRes.appProperties;
+          if (ap && ap.mn) {
+            var count = parseInt(ap.mn, 10);
+            var joined = '';
+            var ok = count >= 1;
+            for (var mp = 0; ok && mp < count; mp++) {
+              if (ap['m' + mp] === undefined || ap['m' + mp] === null) {
+                ok = false;
+              } else {
+                joined += ap['m' + mp];
+              }
+            }
+            if (ok) {
+              meta = JSON.parse(ap.me === '1' ? decodeURIComponent(joined) : joined);
+            }
+          }
+        } catch (metaErr) {
+          meta = {};
+        }
+      }
+      if (!meta || !meta.shards) {
+        meta = JSON.parse(DriveApp.getFileById(tInfo.metaFileId).getBlob().getDataAsString());
+      }
     }
 
     var shardKeys = Object.keys(meta.shards || {}).sort(function (a, b) {

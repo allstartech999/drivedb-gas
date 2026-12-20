@@ -56,7 +56,7 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       var cached = readOnly ? cache.getRef(metaCacheKey_()) : cache.get(metaCacheKey_());
       if (cached) return cached;
     }
-    var meta = Storage.readJsonFile(info.metaFileId);
+    var meta = Storage.readMetaFast(info.metaFileId);
     cache.set(metaCacheKey_(), meta, undefined, undefined, !!readOnly);
     return meta;
   }
@@ -110,20 +110,35 @@ DriveDBInternal_.createTable = function (dbContext, tableName) {
       Storage.writeJsonFilesBatch(dataJobs);
     }
     if (metaEntries.length > 0) {
-      var metaJobs = [];
-      for (var m = 0; m < metaEntries.length; m++) {
-        metaJobs.push(metaEntries[m].job);
+      if (metaEntries.length === 1) {
+        var singleMeta = metaEntries[0];
+        Storage.writeMetaFast(singleMeta.job.fileId, singleMeta.value, singleMeta.text);
+      } else {
+        for (var m = 0; m < metaEntries.length; m++) {
+          var meItem = metaEntries[m];
+          Storage.writeMetaFast(meItem.job.fileId, meItem.value, meItem.text);
+        }
       }
-      Storage.writeJsonFilesBatch(metaJobs);
     }
 
+    var cacheEntries = [];
     for (var c = 0; c < dataEntries.length; c++) {
       var e = dataEntries[c];
-      cache.set(e.cacheKey, e.value, undefined, e.text, true);
+      cacheEntries.push({ key: e.cacheKey, value: e.value, text: e.text, skipL1Clone: true });
     }
     for (var mc = 0; mc < metaEntries.length; mc++) {
       var me = metaEntries[mc];
-      cache.set(me.cacheKey, me.value, undefined, me.text, true);
+      cacheEntries.push({ key: me.cacheKey, value: me.value, text: me.text, skipL1Clone: true });
+    }
+    if (cacheEntries.length > 0) {
+      if (typeof cache.setMany === 'function') {
+        cache.setMany(cacheEntries);
+      } else {
+        for (var ce = 0; ce < cacheEntries.length; ce++) {
+          var entry = cacheEntries[ce];
+          cache.set(entry.key, entry.value, undefined, entry.text, true);
+        }
+      }
     }
   }
 

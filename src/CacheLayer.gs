@@ -205,6 +205,74 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
         : DriveDBInternal_.clone(value);
   }
 
+  /**
+   * Batch-write multiple cache entries into L1 RAM and L2 CacheService using
+   * a single cache.putAll() RPC (and at most one cache.removeAll() for stale keys).
+   * Each entry: { key: string, value: *, text?: string, skipL1Clone?: boolean }
+   * @param {Array.<Object>} entries
+   * @param {number=} ttlSec
+   */
+  function setMany(entries, ttlSec) {
+    if (!isEnabled || !entries || entries.length === 0) return;
+    if (entries.length === 1) {
+      var one = entries[0];
+      set(one.key, one.value, ttlSec, one.text, one.skipL1Clone);
+      return;
+    }
+    var cache = getScriptCache_();
+    var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
+    var putMap = {};
+    var hasPut = false;
+    var staleKeys = [];
+    var staged = [];
+
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      if (!entry) continue;
+      var fullKey = makeKey_(entry.key);
+      var text = typeof entry.text === 'string' ? entry.text : JSON.stringify(entry.value);
+      ram[fullKey] = entry.skipL1Clone ? entry.value : JSON.parse(text);
+      staged.push({ fullKey: fullKey, value: entry.value, text: text, skipL1Clone: entry.skipL1Clone });
+      if (!cache) continue;
+      try {
+        var chunks = splitIntoChunks_(encodeForL2_(text));
+        if (chunks.length === 1) {
+          putMap[fullKey] = chunks[0];
+          hasPut = true;
+          if (chunkCounts[fullKey]) {
+            staleKeys.push(fullKey + ':m');
+            for (var sc = 0; sc < chunkCounts[fullKey]; sc++) {
+              staleKeys.push(fullKey + ':' + sc);
+            }
+            delete chunkCounts[fullKey];
+          }
+        } else if (chunks.length <= 25) {
+          putMap[fullKey + ':m'] = String(chunks.length);
+          for (var c = 0; c < chunks.length; c++) {
+            putMap[fullKey + ':' + c] = chunks[c];
+          }
+          chunkCounts[fullKey] = chunks.length;
+          staleKeys.push(fullKey);
+          hasPut = true;
+        }
+      } catch (e) {
+        // L1 RAM is already updated above
+      }
+    }
+
+    if (!cache) return;
+    try {
+      if (staleKeys.length > 0) {
+        cache.removeAll(staleKeys);
+      }
+      if (hasPut) {
+        cache.putAll(putMap, ttl);
+      }
+    } catch (e2) {
+      // L1 RAM already holds committed values; L2 miss will safely re-read from Drive
+    }
+  }
+
   function remove(key) {
     var fullKey = makeKey_(key);
     delete ram[fullKey];
@@ -316,6 +384,7 @@ DriveDBInternal_.createCache = function (dbId, enabled) {
     get: get,
     getRef: getRef,
     set: set,
+    setMany: setMany,
     remove: remove,
     clearRam: clearRam,
     evictRam: evictRam,

@@ -182,6 +182,9 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
             const pid = files.get(id).parentId;
             return { parents: pid ? [pid] : [] };
           }
+          if (opts && opts.fields === 'appProperties') {
+            return { appProperties: files.get(id).appProperties ? { ...files.get(id).appProperties } : undefined };
+          }
           const content = files.get(id).content;
           if (simulateV3ArrayBug && content.trimStart().startsWith('[')) {
             throw new Error(`HttpResponseException: Response Code: 200. Message: ${content.slice(0, 120)}...`);
@@ -192,6 +195,14 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
           assert.ok(files.has(id), `Drive.Files.update file not found: ${id}`);
           if (blob) {
             files.get(id).content = blob.getDataAsString();
+          }
+          if (meta && meta.appProperties) {
+            const f = files.get(id);
+            f.appProperties = f.appProperties || {};
+            for (const [k, v] of Object.entries(meta.appProperties)) {
+              if (v === null) delete f.appProperties[k];
+              else f.appProperties[k] = String(v);
+            }
           }
           if (meta && meta.trashed !== undefined) {
             files.get(id).trashed = Boolean(meta.trashed);
@@ -207,6 +218,30 @@ function createMockEnv({ enableDriveV3 = false, simulateV3ArrayBug = false, enab
       getOAuthToken: () => 'mock-oauth-token'
     };
     sandbox.UrlFetchApp = {
+      fetch: (url, req) => {
+        const m = url.match(/\/files\/([^?]+)/);
+        const id = m ? decodeURIComponent(m[1]) : null;
+        assert.ok(id && files.has(id), `PATCH file not found: ${url}`);
+        assert.equal(req.method, 'patch');
+        assert.equal(req.headers.Authorization, 'Bearer mock-oauth-token');
+        if (url.includes('uploadType=media')) {
+          files.get(id).content = String(req.payload);
+        } else {
+          const parsed = JSON.parse(String(req.payload));
+          if (parsed && parsed.appProperties) {
+            const f = files.get(id);
+            f.appProperties = f.appProperties || {};
+            for (const [k, v] of Object.entries(parsed.appProperties)) {
+              if (v === null) delete f.appProperties[k];
+              else f.appProperties[k] = String(v);
+            }
+          }
+        }
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ id })
+        };
+      },
       fetchAll: (requests) => {
         parallelBatchCalls++;
         return requests.map((req) => {

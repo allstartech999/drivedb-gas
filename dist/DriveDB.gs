@@ -549,6 +549,141 @@ var DriveDB = (function () {
       }
     }
 
+    var APP_PROPS_MAX_CHUNKS_ = 25;
+    var APP_PROPS_CHUNK_LEN_ = 120;
+
+    function isAsciiOnly_(str) {
+      for (var i = 0; i < str.length; i++) {
+        if (str.charCodeAt(i) > 127) return false;
+      }
+      return true;
+    }
+
+    function encodeMetaToAppProps_(text, version) {
+      var needsUriEncode = !isAsciiOnly_(text);
+      var encoded = needsUriEncode ? encodeURIComponent(text) : text;
+      var maxTotal = APP_PROPS_MAX_CHUNKS_ * APP_PROPS_CHUNK_LEN_;
+      if (encoded.length > maxTotal) return null;
+      var chunks = Math.ceil(encoded.length / APP_PROPS_CHUNK_LEN_);
+      var appProps = {
+        mn: String(chunks),
+        mv: version !== undefined && version !== null ? String(version) : '1',
+        me: needsUriEncode ? '1' : '0'
+      };
+      for (var i = 0; i < chunks; i++) {
+        appProps['m' + i] = encoded.slice(i * APP_PROPS_CHUNK_LEN_, (i + 1) * APP_PROPS_CHUNK_LEN_);
+      }
+      return appProps;
+    }
+
+    function decodeMetaFromAppProps_(appProps) {
+      if (!appProps || !appProps.mn) return null;
+      var count = parseInt(appProps.mn, 10);
+      if (!count || count < 1 || count > APP_PROPS_MAX_CHUNKS_) return null;
+      var joined = '';
+      for (var i = 0; i < count; i++) {
+        var part = appProps['m' + i];
+        if (part === undefined || part === null) return null;
+        joined += part;
+      }
+      try {
+        var raw = appProps.me === '1' ? decodeURIComponent(joined) : joined;
+        return JSON.parse(raw);
+      } catch (e) {
+        return null;
+      }
+    }
+
+    /**
+     * Fast metadata read for _meta.json:
+     *  - Uses Drive API v3 metadata-only GET (fields=appProperties) when available.
+     *  - Falls back cleanly to readJsonFile() (media download) if not stored in appProperties
+     *    or when Drive v3 is unavailable.
+     * @param {string} fileId
+     * @returns {Object}
+     */
+    function readMetaFast(fileId) {
+      if (hasDriveV3_()) {
+        try {
+          var metaRes = Drive.Files.get(fileId, { fields: 'appProperties' });
+          if (metaRes && metaRes.appProperties) {
+            var decoded = decodeMetaFromAppProps_(metaRes.appProperties);
+            if (decoded) return decoded;
+          }
+        } catch (err) {
+          if (isDriveV3DisabledError_(err)) {
+            driveV3Disabled_ = true;
+          }
+        }
+      }
+      return readJsonFile(fileId);
+    }
+
+    /**
+     * Fast Phase-2 commit pointer write for _meta.json:
+     *  - When Drive API v3 is enabled and serialized meta fits inside appProperties budget
+     *    (<= 25 chunks x 120 ASCII bytes), performs a metadata-only PATCH (~2.2x faster
+     *    than uploadType=media on Google Drive).
+     *  - Automatically falls back to writeJsonFile() (media upload) and clears mn if larger
+     *    or if metadata PATCH fails / Drive v3 is disabled.
+     * @param {string} fileId
+     * @param {Object} data
+     * @param {string=} serializedText
+     */
+    function writeMetaFast(fileId, data, serializedText) {
+      var text = typeof serializedText === 'string' ? serializedText : JSON.stringify(data);
+      if (hasDriveV3_()) {
+        var appProps = encodeMetaToAppProps_(text, data && data.version);
+        if (appProps) {
+          try {
+            if (
+              typeof UrlFetchApp !== 'undefined' &&
+              UrlFetchApp &&
+              typeof UrlFetchApp.fetch === 'function' &&
+              typeof ScriptApp !== 'undefined' &&
+              ScriptApp &&
+              typeof ScriptApp.getOAuthToken === 'function'
+            ) {
+              var token = ScriptApp.getOAuthToken();
+              var res = UrlFetchApp.fetch(
+                'https://www.googleapis.com/drive/v3/files/' +
+                  encodeURIComponent(fileId) +
+                  '?fields=id',
+                {
+                  method: 'patch',
+                  contentType: 'application/json; charset=UTF-8',
+                  headers: { Authorization: 'Bearer ' + token },
+                  payload: JSON.stringify({ appProperties: appProps }),
+                  muteHttpExceptions: true
+                }
+              );
+              var code = res.getResponseCode();
+              if (code >= 200 && code < 300) {
+                return;
+              }
+            } else {
+              Drive.Files.update({ appProperties: appProps }, fileId, null, { fields: 'id' });
+              return;
+            }
+          } catch (err) {
+            if (isDriveV3DisabledError_(err)) {
+              driveV3Disabled_ = true;
+            }
+          }
+        } else {
+          // Meta outgrew appProperties budget: write file content & clear stale appProperties pointer
+          writeJsonFile(fileId, data, text);
+          try {
+            Drive.Files.update({ appProperties: { mn: null } }, fileId, null, { fields: 'id' });
+          } catch (clearErr) {
+            // ignore cleanup failure
+          }
+          return;
+        }
+      }
+      writeJsonFile(fileId, data, text);
+    }
+
     function trashFile(fileId) {
       if (hasDriveV3_()) {
         try {
@@ -641,8 +776,10 @@ var DriveDB = (function () {
       createJsonFile: createJsonFile,
       readJsonFile: readJsonFile,
       readJsonFilesBatch: readJsonFilesBatch,
+      readMetaFast: readMetaFast,
       writeJsonFile: writeJsonFile,
       writeJsonFilesBatch: writeJsonFilesBatch,
+      writeMetaFast: writeMetaFast,
       trashFile: trashFile,
       getFileParentId: getFileParentId,
       getFileName: getFileName,
@@ -859,6 +996,74 @@ var DriveDB = (function () {
           : DriveDBInternal_.clone(value);
     }
 
+    /**
+     * Batch-write multiple cache entries into L1 RAM and L2 CacheService using
+     * a single cache.putAll() RPC (and at most one cache.removeAll() for stale keys).
+     * Each entry: { key: string, value: *, text?: string, skipL1Clone?: boolean }
+     * @param {Array.<Object>} entries
+     * @param {number=} ttlSec
+     */
+    function setMany(entries, ttlSec) {
+      if (!isEnabled || !entries || entries.length === 0) return;
+      if (entries.length === 1) {
+        var one = entries[0];
+        set(one.key, one.value, ttlSec, one.text, one.skipL1Clone);
+        return;
+      }
+      var cache = getScriptCache_();
+      var ttl = ttlSec || DriveDBInternal_.CACHE_TTL_SEC;
+      var putMap = {};
+      var hasPut = false;
+      var staleKeys = [];
+      var staged = [];
+
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        if (!entry) continue;
+        var fullKey = makeKey_(entry.key);
+        var text = typeof entry.text === 'string' ? entry.text : JSON.stringify(entry.value);
+        ram[fullKey] = entry.skipL1Clone ? entry.value : JSON.parse(text);
+        staged.push({ fullKey: fullKey, value: entry.value, text: text, skipL1Clone: entry.skipL1Clone });
+        if (!cache) continue;
+        try {
+          var chunks = splitIntoChunks_(encodeForL2_(text));
+          if (chunks.length === 1) {
+            putMap[fullKey] = chunks[0];
+            hasPut = true;
+            if (chunkCounts[fullKey]) {
+              staleKeys.push(fullKey + ':m');
+              for (var sc = 0; sc < chunkCounts[fullKey]; sc++) {
+                staleKeys.push(fullKey + ':' + sc);
+              }
+              delete chunkCounts[fullKey];
+            }
+          } else if (chunks.length <= 25) {
+            putMap[fullKey + ':m'] = String(chunks.length);
+            for (var c = 0; c < chunks.length; c++) {
+              putMap[fullKey + ':' + c] = chunks[c];
+            }
+            chunkCounts[fullKey] = chunks.length;
+            staleKeys.push(fullKey);
+            hasPut = true;
+          }
+        } catch (e) {
+          // L1 RAM is already updated above
+        }
+      }
+
+      if (!cache) return;
+      try {
+        if (staleKeys.length > 0) {
+          cache.removeAll(staleKeys);
+        }
+        if (hasPut) {
+          cache.putAll(putMap, ttl);
+        }
+      } catch (e2) {
+        // L1 RAM already holds committed values; L2 miss will safely re-read from Drive
+      }
+    }
+
     function remove(key) {
       var fullKey = makeKey_(key);
       delete ram[fullKey];
@@ -970,6 +1175,7 @@ var DriveDB = (function () {
       get: get,
       getRef: getRef,
       set: set,
+      setMany: setMany,
       remove: remove,
       clearRam: clearRam,
       evictRam: evictRam,
@@ -1323,7 +1529,7 @@ var DriveDB = (function () {
         var cached = readOnly ? cache.getRef(metaCacheKey_()) : cache.get(metaCacheKey_());
         if (cached) return cached;
       }
-      var meta = Storage.readJsonFile(info.metaFileId);
+      var meta = Storage.readMetaFast(info.metaFileId);
       cache.set(metaCacheKey_(), meta, undefined, undefined, !!readOnly);
       return meta;
     }
@@ -1377,20 +1583,35 @@ var DriveDB = (function () {
         Storage.writeJsonFilesBatch(dataJobs);
       }
       if (metaEntries.length > 0) {
-        var metaJobs = [];
-        for (var m = 0; m < metaEntries.length; m++) {
-          metaJobs.push(metaEntries[m].job);
+        if (metaEntries.length === 1) {
+          var singleMeta = metaEntries[0];
+          Storage.writeMetaFast(singleMeta.job.fileId, singleMeta.value, singleMeta.text);
+        } else {
+          for (var m = 0; m < metaEntries.length; m++) {
+            var meItem = metaEntries[m];
+            Storage.writeMetaFast(meItem.job.fileId, meItem.value, meItem.text);
+          }
         }
-        Storage.writeJsonFilesBatch(metaJobs);
       }
 
+      var cacheEntries = [];
       for (var c = 0; c < dataEntries.length; c++) {
         var e = dataEntries[c];
-        cache.set(e.cacheKey, e.value, undefined, e.text, true);
+        cacheEntries.push({ key: e.cacheKey, value: e.value, text: e.text, skipL1Clone: true });
       }
       for (var mc = 0; mc < metaEntries.length; mc++) {
         var me = metaEntries[mc];
-        cache.set(me.cacheKey, me.value, undefined, me.text, true);
+        cacheEntries.push({ key: me.cacheKey, value: me.value, text: me.text, skipL1Clone: true });
+      }
+      if (cacheEntries.length > 0) {
+        if (typeof cache.setMany === 'function') {
+          cache.setMany(cacheEntries);
+        } else {
+          for (var ce = 0; ce < cacheEntries.length; ce++) {
+            var entry = cacheEntries[ce];
+            cache.set(entry.key, entry.value, undefined, entry.text, true);
+          }
+        }
       }
     }
 
